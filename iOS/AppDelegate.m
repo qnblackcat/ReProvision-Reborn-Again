@@ -89,6 +89,7 @@
     NSDictionary<NSString *, UIColor *> *colors = @{
         @"systemBackgroundColor": [UIColor whiteColor],
         @"systemGroupedBackgroundColor": [UIColor colorWithRed:242.0/255.0 green:242.0/255.0 blue:247.0/255.0 alpha:1.0],
+        @"secondarySystemGroupedBackgroundColor": [UIColor whiteColor],
         @"tertiarySystemGroupedBackgroundColor": [UIColor whiteColor],
         @"tertiarySystemFillColor": [UIColor colorWithRed:118.0/255.0 green:118.0/255.0 blue:128.0/255.0 alpha:0.12],
         @"labelColor": [UIColor blackColor],
@@ -148,7 +149,9 @@
         [tabAppearance configureWithDefaultBackground];
         tabAppearance.backgroundColor = [UIColor systemBackgroundColor];
         tabBar.standardAppearance = tabAppearance;
-        tabBar.scrollEdgeAppearance = tabAppearance;
+        if (@available(iOS 15.0, *)) {
+            tabBar.scrollEdgeAppearance = tabAppearance;
+        }
     }
 
     [UITableView appearance].backgroundColor = [UIColor systemGroupedBackgroundColor];

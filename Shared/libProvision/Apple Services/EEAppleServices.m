@@ -159,7 +159,9 @@ andCompletionHandler:(void (^)(NSError *, NSDictionary *))completionHandler {
         [self populateHeaders:request method:method credentials:credentials];
 
         NSURLSessionConfiguration *sessionConfig = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-        sessionConfig.waitsForConnectivity = YES;
+        if (@available(iOS 11.0, *)) {
+            sessionConfig.waitsForConnectivity = YES;
+        }
         sessionConfig.timeoutIntervalForRequest = 20.0;
         sessionConfig.timeoutIntervalForResource = 45.0;
         NSURLSession *session = [NSURLSession sessionWithConfiguration:sessionConfig delegate:nil delegateQueue:nil];
