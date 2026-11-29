@@ -75,7 +75,7 @@ fi
 mkdir -p "$PRODUCT_ROOT" "$OBJECT_ROOT" "$BUILD_ROOT/module-cache"
 xattr -w com.apple.xcode.CreatedByBuildSystem true "$PRODUCT_ROOT" "$OBJECT_ROOT"
 
-COMMON_SETTINGS="ARCHS=arm64 ONLY_ACTIVE_ARCH=NO IPHONEOS_DEPLOYMENT_TARGET=15.0 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ENABLE_USER_SCRIPT_SANDBOXING=NO GCC_TREAT_WARNINGS_AS_ERRORS=NO CLANG_MODULE_CACHE_PATH=$BUILD_ROOT/module-cache SYMROOT=$PRODUCT_ROOT OBJROOT=$OBJECT_ROOT"
+COMMON_SETTINGS="ARCHS=arm64 ONLY_ACTIVE_ARCH=NO IPHONEOS_DEPLOYMENT_TARGET=${ROOTLESS_DEPLOYMENT_TARGET:-15.0} CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ENABLE_USER_SCRIPT_SANDBOXING=NO GCC_TREAT_WARNINGS_AS_ERRORS=NO CLANG_MODULE_CACHE_PATH=$BUILD_ROOT/module-cache SYMROOT=$PRODUCT_ROOT OBJROOT=$OBJECT_ROOT"
 EXCLUDED_RESOURCES="FIRInAppMessageDisplayStoryboard.storyboard Main.storyboard LaunchScreen.storyboard Assets.xcassets GoogleService-Info.plist"
 
 # Clean the app products first so the subsequent Pods build remains available
@@ -119,6 +119,11 @@ for executable in "$APP_DIR/ReProvision" "$APP_DIR/PlugIns/Share.appex/Share" "$
 		exit 1
 	fi
 done
+
+# build-rootful.sh reuses the binaries and does not want a rootless .deb.
+if [ "${ROOTLESS_SKIP_PACKAGE:-0}" = "1" ]; then
+	exit 0
+fi
 
 chmod 0755 "$PROJECT_DIR/iOS/RootlessPackage/DEBIAN/postinst" "$PROJECT_DIR/iOS/RootlessPackage/DEBIAN/prerm"
 /usr/bin/perl "$THEOS_ROOT/vendor/dm.pl/dm.pl" -Zgzip \

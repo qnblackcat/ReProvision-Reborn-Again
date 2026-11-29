@@ -76,7 +76,7 @@
 
 #pragma mark - Bottom controls
 
-// Server selection is offered on iOS 15 and newer.
+// Sign-in always uses an anisette server.
 - (BOOL)_usesRemoteAnisette {
     return [RPVRemoteAnisetteProvider supportsServerSelection];
 }

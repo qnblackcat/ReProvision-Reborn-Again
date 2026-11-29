@@ -128,7 +128,11 @@
     self.view.backgroundColor = [UIColor clearColor];
 
     // Load up blur view, and content view as needed.
-    UIBlurEffect *blurEffect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
+    UIBlurEffectStyle blurStyle = UIBlurEffectStyleExtraLight;
+    if (@available(iOS 13.0, *)) {
+        blurStyle = UIBlurEffectStyleSystemMaterial;
+    }
+    UIBlurEffect *blurEffect = [UIBlurEffect effectWithStyle:blurStyle];
     self.backgroundView = [[UIVisualEffectView alloc] initWithEffect:blurEffect];
     self.backgroundView.contentView.userInteractionEnabled = YES;
 

@@ -7,8 +7,9 @@ extern NSString *const RPVAnisetteServerPreferenceKey;
 extern NSString *const RPVAnisetteCustomServerPreferenceKey;
 // RPVAnisetteServerPreferenceKey value that selects the custom server.
 extern NSString *const RPVAnisetteCustomServerValue;
-// RPVAnisetteServerPreferenceKey value that uses the device's own AuthKit
-// anisette instead of a server (experimental on iOS 17+).
+// Legacy RPVAnisetteServerPreferenceKey value for the device's own AuthKit
+// anisette. Apple no longer accepts it, so it is ignored and the default server
+// is used instead.
 extern NSString *const RPVAnisetteAuthKitValue;
 extern NSString *const RPVAnisetteDefaultServer;
 
@@ -56,12 +57,12 @@ extern NSString *const RPVAnisetteDefaultServer;
 + (NSString *)currentServerURL;
 
 /**
- YES when the user chose the device's own AuthKit anisette instead of a server.
+ Always NO: device (AuthKit) anisette is no longer accepted by Apple.
  */
 + (BOOL)usesDeviceAnisette;
 
 /**
- YES when this iOS version can sign in with a remote anisette server (iOS 15+).
+ YES when this build signs in with a remote anisette server (always, on iOS 10-13).
  */
 + (BOOL)supportsServerSelection;
 

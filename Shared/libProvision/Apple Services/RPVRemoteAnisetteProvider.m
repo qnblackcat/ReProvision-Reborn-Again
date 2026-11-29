@@ -2,6 +2,8 @@
 
 #import <corecrypto/ccdigest.h>
 #import <corecrypto/ccsha2.h>
+#import <CommonCrypto/CommonDigest.h>
+#import <Security/Security.h>
 
 NSString *const RPVAnisetteServerPreferenceKey = @"anisetteServer";
 NSString *const RPVAnisetteCustomServerPreferenceKey = @"anisetteCustomServer";
@@ -76,7 +78,532 @@ static NSString *RPVSHA256String(NSString *string) {
     return result;
 }
 
-@interface RPVRemoteAnisetteProvider () <NSURLSessionWebSocketDelegate>
+#pragma mark - WebSocket client
+
+typedef void (^RPVWebSocketErrorBlock)(NSError *_Nullable error);
+typedef void (^RPVWebSocketMessageBlock)(NSString *_Nullable message, NSError *_Nullable error);
+
+static NSString *const RPVWebSocketGUID = @"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/**
+ Minimal text-only WebSocket client for the anisette provisioning session.
+ iOS 13+ wraps NSURLSessionWebSocketTask. Older systems have no system
+ WebSocket API, so they use a small RFC 6455 client over CFStream (TLS).
+ */
+@interface RPVWebSocketClient : NSObject <NSStreamDelegate, NSURLSessionWebSocketDelegate>
+- (instancetype)initWithURL:(NSURL *)URL;
+- (void)openWithCompletion:(RPVWebSocketErrorBlock)completion;
+- (void)sendString:(NSString *)string completion:(RPVWebSocketErrorBlock)completion;
+- (void)receiveStringWithCompletion:(RPVWebSocketMessageBlock)completion;
+- (void)close;
+@end
+
+@implementation RPVWebSocketClient {
+    NSURL *_URL;
+    RPVWebSocketErrorBlock _openCompletion;
+    BOOL _legacy;
+
+    // iOS 13+
+    NSURLSession *_session;
+    id _task;
+
+    // iOS 10-12. Everything below is only touched on _thread.
+    NSThread *_thread;
+    volatile BOOL _stop;
+    NSInputStream *_input;
+    NSOutputStream *_output;
+    NSMutableData *_readBuffer;
+    NSMutableData *_writeBuffer;
+    NSMutableData *_fragments;
+    NSString *_key;
+    BOOL _handshakeDone;
+    NSUInteger _queuedBytes;
+    NSUInteger _writtenBytes;
+    NSMutableArray<RPVWebSocketMessageBlock> *_receivers;
+    NSMutableArray<NSString *> *_inbox;
+    NSMutableArray<NSDictionary *> *_sendWaiters;
+    NSError *_failure;
+}
+
+- (instancetype)initWithURL:(NSURL *)URL {
+    self = [super init];
+    if (self) {
+        _URL = URL;
+    }
+    return self;
+}
+
+#pragma mark Open / close
+
+- (void)openWithCompletion:(RPVWebSocketErrorBlock)completion {
+    @synchronized (self) {
+        _openCompletion = [completion copy];
+    }
+
+    if (@available(iOS 13.0, *)) {
+        NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        configuration.timeoutIntervalForRequest = 20.0;
+        configuration.timeoutIntervalForResource = 60.0;
+        configuration.waitsForConnectivity = YES;
+        _session = [NSURLSession sessionWithConfiguration:configuration delegate:self delegateQueue:nil];
+        NSURLSessionWebSocketTask *task = [_session webSocketTaskWithURL:_URL];
+        _task = task;
+        [task resume];
+    } else {
+        _legacy = YES;
+        _readBuffer = [NSMutableData data];
+        _writeBuffer = [NSMutableData data];
+        _receivers = [NSMutableArray array];
+        _inbox = [NSMutableArray array];
+        _sendWaiters = [NSMutableArray array];
+        _thread = [[NSThread alloc] initWithTarget:self selector:@selector(_threadMain) object:nil];
+        _thread.name = @"jp.soh.reprovision.websocket";
+        [_thread start];
+        [self _onThread:^{ [self _startConnection]; }];
+    }
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20.0 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        [self _finishOpenWithError:[NSError errorWithDomain:NSURLErrorDomain
+                                                       code:NSURLErrorTimedOut
+                                                   userInfo:@{NSLocalizedDescriptionKey: @"The anisette provisioning socket timed out"}]];
+    });
+}
+
+- (void)_finishOpenWithError:(NSError *)error {
+    RPVWebSocketErrorBlock block = nil;
+    @synchronized (self) {
+        block = _openCompletion;
+        _openCompletion = nil;
+    }
+    if (!block) return;
+    if (error) [self close];
+    block(error);
+}
+
+- (void)close {
+    if (_legacy) {
+        [self _onThread:^{ [self _teardown]; }];
+        return;
+    }
+    if (@available(iOS 13.0, *)) {
+        NSURLSessionWebSocketTask *task = _task;
+        _task = nil;
+        [task cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
+        [_session invalidateAndCancel];
+        _session = nil;
+    }
+}
+
+#pragma mark Send / receive
+
+- (void)sendString:(NSString *)string completion:(RPVWebSocketErrorBlock)completion {
+    if (_legacy) {
+        if (_stop) {
+            if (completion) completion(RPVAnisetteError(16, @"The anisette provisioning socket is closed"));
+            return;
+        }
+        [self _onThread:^{
+            if (self->_failure) {
+                if (completion) completion(self->_failure);
+                return;
+            }
+            [self _enqueueFrameWithOpcode:0x1
+                                  payload:[string dataUsingEncoding:NSUTF8StringEncoding]
+                               completion:completion];
+        }];
+        return;
+    }
+    if (@available(iOS 13.0, *)) {
+        NSURLSessionWebSocketTask *task = _task;
+        if (!task) {
+            if (completion) completion(RPVAnisetteError(16, @"The anisette provisioning socket is closed"));
+            return;
+        }
+        [task sendMessage:[[NSURLSessionWebSocketMessage alloc] initWithString:string]
+        completionHandler:^(NSError *error) { if (completion) completion(error); }];
+    }
+}
+
+- (void)receiveStringWithCompletion:(RPVWebSocketMessageBlock)completion {
+    if (_legacy) {
+        if (_stop) {
+            completion(nil, _failure ?: RPVAnisetteError(5, @"The anisette provisioning session ended early"));
+            return;
+        }
+        [self _onThread:^{
+            if (self->_inbox.count > 0) {
+                NSString *message = self->_inbox.firstObject;
+                [self->_inbox removeObjectAtIndex:0];
+                completion(message, nil);
+            } else if (self->_failure) {
+                completion(nil, self->_failure);
+            } else {
+                [self->_receivers addObject:[completion copy]];
+            }
+        }];
+        return;
+    }
+    if (@available(iOS 13.0, *)) {
+        NSURLSessionWebSocketTask *task = _task;
+        if (!task) {
+            completion(nil, RPVAnisetteError(5, @"The anisette provisioning session ended early"));
+            return;
+        }
+        [task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *message, NSError *error) {
+            if (error || !message) {
+                completion(nil, error ?: RPVAnisetteError(5, @"The anisette provisioning session ended early"));
+                return;
+            }
+            NSString *string = message.string;
+            if (!string && message.data) {
+                string = [[NSString alloc] initWithData:message.data encoding:NSUTF8StringEncoding];
+            }
+            completion(string, string ? nil : RPVAnisetteError(6, @"The anisette provider returned invalid data"));
+        }];
+    }
+}
+
+#pragma mark NSURLSessionWebSocketDelegate (iOS 13+)
+
+- (void)URLSession:(NSURLSession *)session
+      webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask
+ didOpenWithProtocol:(NSString *)protocol API_AVAILABLE(ios(13.0)) {
+    [self _finishOpenWithError:nil];
+}
+
+- (void)URLSession:(NSURLSession *)session
+      webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask
+  didCloseWithCode:(NSURLSessionWebSocketCloseCode)closeCode
+             reason:(NSData *)reason API_AVAILABLE(ios(13.0)) {
+    [self _finishOpenWithError:RPVAnisetteError(16, @"The anisette provisioning socket closed before it was ready")];
+}
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didCompleteWithError:(NSError *)error {
+    if (error) {
+        [self _finishOpenWithError:error];
+    }
+}
+
+#pragma mark Legacy socket thread
+
+- (void)_threadMain {
+    @autoreleasepool {
+        NSRunLoop *loop = [NSRunLoop currentRunLoop];
+        [loop addPort:[NSMachPort port] forMode:NSDefaultRunLoopMode];
+        while (!_stop && [loop runMode:NSDefaultRunLoopMode beforeDate:[NSDate distantFuture]]) {
+        }
+    }
+}
+
+- (void)_onThread:(dispatch_block_t)block {
+    if (!_thread || _stop) return;
+    [self performSelector:@selector(_runBlock:) onThread:_thread withObject:[block copy] waitUntilDone:NO];
+}
+
+- (void)_runBlock:(dispatch_block_t)block {
+    block();
+}
+
+- (void)_startConnection {
+    NSString *host = _URL.host;
+    NSInteger port = _URL.port ? _URL.port.integerValue : 443;
+
+    CFReadStreamRef readStream = NULL;
+    CFWriteStreamRef writeStream = NULL;
+    CFStreamCreatePairWithSocketToHost(kCFAllocatorDefault, (__bridge CFStringRef)host, (UInt32)port,
+                                       &readStream, &writeStream);
+    if (!readStream || !writeStream) {
+        if (readStream) CFRelease(readStream);
+        if (writeStream) CFRelease(writeStream);
+        [self _failWithError:RPVAnisetteError(16, @"Could not open a connection to the anisette server")];
+        return;
+    }
+    _input = CFBridgingRelease(readStream);
+    _output = CFBridgingRelease(writeStream);
+    [_input setProperty:NSStreamSocketSecurityLevelNegotiatedSSL forKey:NSStreamSocketSecurityLevelKey];
+    [_output setProperty:NSStreamSocketSecurityLevelNegotiatedSSL forKey:NSStreamSocketSecurityLevelKey];
+
+    uint8_t keyBytes[16];
+    if (SecRandomCopyBytes(kSecRandomDefault, sizeof(keyBytes), keyBytes) != errSecSuccess) {
+        arc4random_buf(keyBytes, sizeof(keyBytes));
+    }
+    _key = [[NSData dataWithBytes:keyBytes length:sizeof(keyBytes)] base64EncodedStringWithOptions:0];
+
+    NSString *path = _URL.path.length > 0 ? _URL.path : @"/";
+    if (_URL.query.length > 0) path = [path stringByAppendingFormat:@"?%@", _URL.query];
+    NSString *hostHeader = (_URL.port && port != 443) ? [NSString stringWithFormat:@"%@:%ld", host, (long)port] : host;
+    NSString *request = [NSString stringWithFormat:
+        @"GET %@ HTTP/1.1\r\nHost: %@\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        @"Sec-WebSocket-Key: %@\r\nSec-WebSocket-Version: 13\r\n\r\n", path, hostHeader, _key];
+    NSData *requestData = [request dataUsingEncoding:NSUTF8StringEncoding];
+    [_writeBuffer appendData:requestData];
+    _queuedBytes += requestData.length;
+
+    NSRunLoop *loop = [NSRunLoop currentRunLoop];
+    for (NSStream *stream in @[_input, _output]) {
+        stream.delegate = self;
+        [stream scheduleInRunLoop:loop forMode:NSDefaultRunLoopMode];
+        [stream open];
+    }
+}
+
+- (void)stream:(NSStream *)stream handleEvent:(NSStreamEvent)event {
+    if (_stop) return;
+    switch (event) {
+        case NSStreamEventHasBytesAvailable:
+            [self _readAvailable];
+            break;
+        case NSStreamEventHasSpaceAvailable:
+            [self _flush];
+            break;
+        case NSStreamEventErrorOccurred:
+            [self _failWithError:stream.streamError ?: RPVAnisetteError(16, @"The anisette provisioning socket failed")];
+            break;
+        case NSStreamEventEndEncountered:
+            [self _failWithError:RPVAnisetteError(16, @"The anisette provisioning socket closed unexpectedly")];
+            break;
+        default:
+            break;
+    }
+}
+
+- (void)_readAvailable {
+    uint8_t buffer[4096];
+    while (!_stop && _input.hasBytesAvailable) {
+        NSInteger count = [_input read:buffer maxLength:sizeof(buffer)];
+        if (count < 0) {
+            [self _failWithError:_input.streamError ?: RPVAnisetteError(16, @"The anisette provisioning socket failed")];
+            return;
+        }
+        if (count == 0) break;
+        [_readBuffer appendBytes:buffer length:(NSUInteger)count];
+    }
+    [self _processReadBuffer];
+}
+
+- (void)_flush {
+    while (!_stop && _writeBuffer.length > 0 && _output.hasSpaceAvailable) {
+        NSInteger count = [_output write:_writeBuffer.bytes maxLength:_writeBuffer.length];
+        if (count < 0) {
+            [self _failWithError:_output.streamError ?: RPVAnisetteError(16, @"The anisette provisioning socket failed")];
+            return;
+        }
+        if (count == 0) break;
+        [_writeBuffer replaceBytesInRange:NSMakeRange(0, (NSUInteger)count) withBytes:NULL length:0];
+        _writtenBytes += (NSUInteger)count;
+    }
+
+    NSArray *waiters = [_sendWaiters copy];
+    for (NSDictionary *waiter in waiters) {
+        if ([waiter[@"offset"] unsignedIntegerValue] <= _writtenBytes) {
+            [_sendWaiters removeObject:waiter];
+            ((RPVWebSocketErrorBlock)waiter[@"block"])(nil);
+        }
+    }
+}
+
+- (BOOL)_validateHandshakeResponse:(NSString *)head {
+    NSArray<NSString *> *lines = [head componentsSeparatedByString:@"\r\n"];
+    if (lines.count == 0 || ![lines[0] hasPrefix:@"HTTP/1.1 101"]) return NO;
+
+    NSData *input = [[_key stringByAppendingString:RPVWebSocketGUID] dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_SHA1_DIGEST_LENGTH];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CC_SHA1(input.bytes, (CC_LONG)input.length, digest);
+#pragma clang diagnostic pop
+    NSString *expected = [[NSData dataWithBytes:digest length:sizeof(digest)] base64EncodedStringWithOptions:0];
+
+    for (NSString *line in lines) {
+        NSRange colon = [line rangeOfString:@":"];
+        if (colon.location == NSNotFound) continue;
+        NSString *name = [[line substringToIndex:colon.location] lowercaseString];
+        NSString *value = [[line substringFromIndex:colon.location + 1]
+                           stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if ([name isEqualToString:@"sec-websocket-accept"]) {
+            return [value isEqualToString:expected];
+        }
+    }
+    return NO;
+}
+
+- (void)_processReadBuffer {
+    if (!_handshakeDone) {
+        NSData *terminator = [@"\r\n\r\n" dataUsingEncoding:NSASCIIStringEncoding];
+        NSRange range = [_readBuffer rangeOfData:terminator options:0 range:NSMakeRange(0, _readBuffer.length)];
+        if (range.location == NSNotFound) {
+            if (_readBuffer.length > 16384) {
+                [self _failWithError:RPVAnisetteError(16, @"Invalid WebSocket handshake response")];
+            }
+            return;
+        }
+        NSString *head = [[NSString alloc] initWithData:[_readBuffer subdataWithRange:NSMakeRange(0, range.location)]
+                                               encoding:NSISOLatin1StringEncoding];
+        [_readBuffer replaceBytesInRange:NSMakeRange(0, NSMaxRange(range)) withBytes:NULL length:0];
+        if (![self _validateHandshakeResponse:head]) {
+            [self _failWithError:RPVAnisetteError(16, @"The anisette server refused the WebSocket upgrade")];
+            return;
+        }
+        _handshakeDone = YES;
+        [self _finishOpenWithError:nil];
+    }
+
+    while (!_stop && [self _parseFrame]) {
+    }
+}
+
+- (BOOL)_parseFrame {
+    NSUInteger length = _readBuffer.length;
+    const uint8_t *bytes = _readBuffer.bytes;
+    if (length < 2) return NO;
+
+    BOOL fin = (bytes[0] & 0x80) != 0;
+    uint8_t opcode = bytes[0] & 0x0F;
+    BOOL masked = (bytes[1] & 0x80) != 0;
+    uint64_t payloadLength = bytes[1] & 0x7F;
+    NSUInteger offset = 2;
+
+    if (payloadLength == 126) {
+        if (length < 4) return NO;
+        payloadLength = ((uint64_t)bytes[2] << 8) | bytes[3];
+        offset = 4;
+    } else if (payloadLength == 127) {
+        if (length < 10) return NO;
+        payloadLength = 0;
+        for (int index = 2; index < 10; index++) payloadLength = (payloadLength << 8) | bytes[index];
+        offset = 10;
+    }
+    if (payloadLength > 4 * 1024 * 1024) {
+        [self _failWithError:RPVAnisetteError(6, @"The anisette provider returned invalid data")];
+        return NO;
+    }
+
+    uint8_t mask[4] = {0, 0, 0, 0};
+    if (masked) {
+        if (length < offset + 4) return NO;
+        memcpy(mask, bytes + offset, 4);
+        offset += 4;
+    }
+    if (length < offset + payloadLength) return NO;
+
+    NSMutableData *payload = [NSMutableData dataWithBytes:bytes + offset length:(NSUInteger)payloadLength];
+    if (masked) {
+        uint8_t *payloadBytes = payload.mutableBytes;
+        for (NSUInteger index = 0; index < payload.length; index++) payloadBytes[index] ^= mask[index % 4];
+    }
+    [_readBuffer replaceBytesInRange:NSMakeRange(0, offset + (NSUInteger)payloadLength) withBytes:NULL length:0];
+
+    switch (opcode) {
+        case 0x0:
+        case 0x1:
+        case 0x2:
+            if (opcode != 0x0) {
+                _fragments = payload;
+            } else {
+                [_fragments appendData:payload];
+            }
+            if (fin && _fragments) {
+                NSString *message = [[NSString alloc] initWithData:_fragments encoding:NSUTF8StringEncoding];
+                _fragments = nil;
+                [self _deliverMessage:message];
+            }
+            return YES;
+        case 0x8:
+            [self _failWithError:RPVAnisetteError(16, @"The anisette provisioning socket was closed by the server")];
+            return NO;
+        case 0x9:
+            [self _enqueueFrameWithOpcode:0xA payload:payload completion:nil];
+            return YES;
+        default:
+            return YES;
+    }
+}
+
+- (void)_deliverMessage:(NSString *)message {
+    if (!message) {
+        [self _failWithError:RPVAnisetteError(6, @"The anisette provider returned invalid data")];
+        return;
+    }
+    if (_receivers.count > 0) {
+        RPVWebSocketMessageBlock block = _receivers.firstObject;
+        [_receivers removeObjectAtIndex:0];
+        block(message, nil);
+    } else {
+        [_inbox addObject:message];
+    }
+}
+
+- (void)_enqueueFrameWithOpcode:(uint8_t)opcode payload:(NSData *)payload completion:(RPVWebSocketErrorBlock)completion {
+    NSMutableData *frame = [NSMutableData data];
+    uint8_t first = 0x80 | opcode;
+    [frame appendBytes:&first length:1];
+
+    NSUInteger count = payload.length;
+    if (count < 126) {
+        uint8_t second = 0x80 | (uint8_t)count;
+        [frame appendBytes:&second length:1];
+    } else if (count <= 0xFFFF) {
+        uint8_t header[3] = {0x80 | 126, (uint8_t)(count >> 8), (uint8_t)(count & 0xFF)};
+        [frame appendBytes:header length:3];
+    } else {
+        uint8_t header[9] = {0x80 | 127, 0, 0, 0, 0,
+                             (uint8_t)(count >> 24), (uint8_t)(count >> 16), (uint8_t)(count >> 8), (uint8_t)count};
+        [frame appendBytes:header length:9];
+    }
+
+    uint8_t mask[4];
+    if (SecRandomCopyBytes(kSecRandomDefault, sizeof(mask), mask) != errSecSuccess) {
+        arc4random_buf(mask, sizeof(mask));
+    }
+    [frame appendBytes:mask length:4];
+    NSMutableData *masked = [payload mutableCopy];
+    uint8_t *maskedBytes = masked.mutableBytes;
+    for (NSUInteger index = 0; index < masked.length; index++) maskedBytes[index] ^= mask[index % 4];
+    [frame appendData:masked];
+
+    [_writeBuffer appendData:frame];
+    _queuedBytes += frame.length;
+    if (completion) {
+        [_sendWaiters addObject:@{@"offset": @(_queuedBytes), @"block": [completion copy]}];
+    }
+    [self _flush];
+}
+
+- (void)_failWithError:(NSError *)error {
+    if (!_failure) _failure = error;
+    [self _finishOpenWithError:error];
+    [self _teardown];
+}
+
+- (void)_teardown {
+    if (_stop) return;
+    NSError *error = _failure ?: RPVAnisetteError(16, @"The anisette provisioning socket closed");
+
+    for (NSStream *stream in @[_input ?: [NSNull null], _output ?: [NSNull null]]) {
+        if (![stream isKindOfClass:[NSStream class]]) continue;
+        stream.delegate = nil;
+        [stream removeFromRunLoop:[NSRunLoop currentRunLoop] forMode:NSDefaultRunLoopMode];
+        [stream close];
+    }
+    _input = nil;
+    _output = nil;
+
+    NSArray *receivers = [_receivers copy];
+    NSArray *waiters = [_sendWaiters copy];
+    [_receivers removeAllObjects];
+    [_sendWaiters removeAllObjects];
+    _stop = YES;
+
+    for (RPVWebSocketMessageBlock block in receivers) block(nil, error);
+    for (NSDictionary *waiter in waiters) ((RPVWebSocketErrorBlock)waiter[@"block"])(error);
+}
+
+@end
+
+@interface RPVRemoteAnisetteProvider ()
 @property (nonatomic, strong) NSURLSession *session;
 @property (nonatomic, strong) NSUUID *localUserUUID;
 @property (nonatomic, copy) NSString *localUserID;
@@ -85,8 +612,6 @@ static NSString *RPVSHA256String(NSString *string) {
 @property (nonatomic, copy, readwrite) NSString *userAgent;
 @property (nonatomic, copy) NSData *cachedProvisioningInfo;
 @property (nonatomic, copy) NSString *cachedRoutingInfo;
-@property (nonatomic, strong) NSURLSessionWebSocketTask *openingWebSocketTask;
-@property (nonatomic, copy) void (^webSocketOpenCompletion)(NSURLSessionWebSocketTask *task, NSError *error);
 @end
 
 @implementation RPVRemoteAnisetteProvider
@@ -97,8 +622,10 @@ static NSString *RPVSHA256String(NSString *string) {
         NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         configuration.timeoutIntervalForRequest = 20.0;
         configuration.timeoutIntervalForResource = 60.0;
-        configuration.waitsForConnectivity = YES;
-        self.session = [NSURLSession sessionWithConfiguration:configuration delegate:self delegateQueue:nil];
+        if (@available(iOS 11.0, *)) {
+            configuration.waitsForConnectivity = YES;
+        }
+        self.session = [NSURLSession sessionWithConfiguration:configuration delegate:nil delegateQueue:nil];
 
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
         NSString *uuidString = [defaults stringForKey:RPVAnisetteUUIDKey];
@@ -140,18 +667,14 @@ static NSString *RPVSHA256String(NSString *string) {
         [options addObject:@{@"value": server[0], @"name": server[1],
                              @"title": [NSString stringWithFormat:@"%@ · %@", server[1], server[0]]}];
     }
-    // Device (AuthKit) is no longer offered (sign-in fails with -22410). It is
-    // listed only while already selected, so existing users keep working and can
-    // switch away.
-    if ([self usesDeviceAnisette]) {
-        [options addObject:@{@"value": RPVAnisetteAuthKitValue, @"name": @"Device (AuthKit)", @"title": @"Device (AuthKit)"}];
-    }
     [options addObject:@{@"value": RPVAnisetteCustomServerValue, @"name": @"Custom", @"title": @"Custom"}];
     return options;
 }
 
 + (BOOL)supportsServerSelection {
-    return [[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){15, 0, 0}];
+    // This branch targets iOS 10-13, where the device's own AuthKit anisette is
+    // no longer accepted by Apple, so a server is always used.
+    return YES;
 }
 
 + (NSString *)defaultServerValue {
@@ -197,9 +720,9 @@ static NSString *RPVSHA256String(NSString *string) {
 }
 
 + (BOOL)usesDeviceAnisette {
-    id selection = [[NSUserDefaults standardUserDefaults] objectForKey:RPVAnisetteServerPreferenceKey];
-    if (!selection) selection = [self defaultServerValue];
-    return [selection isEqual:RPVAnisetteAuthKitValue];
+    // Apple rejects device (AuthKit) anisette, so it is never used. A stored
+    // "authkit" selection falls back to the default server.
+    return NO;
 }
 
 + (void)resetStoredStateForCurrentServer {
@@ -242,74 +765,6 @@ static NSString *RPVSHA256String(NSString *string) {
     [defaults removeObjectForKey:RPVAnisetteProvisioningKey(self.serverURL)];
     [defaults removeObjectForKey:RPVAnisetteRoutingInfoKey(self.serverURL)];
     [defaults synchronize];
-}
-
-- (void)finishOpeningWebSocketTask:(NSURLSessionWebSocketTask *)task error:(NSError *)error {
-    __block void (^completion)(NSURLSessionWebSocketTask *, NSError *) = nil;
-    @synchronized (self) {
-        if (task == self.openingWebSocketTask && self.webSocketOpenCompletion) {
-            completion = self.webSocketOpenCompletion;
-            self.webSocketOpenCompletion = nil;
-            self.openingWebSocketTask = nil;
-        }
-    }
-    if (completion) {
-        completion(error ? nil : task, error);
-    }
-}
-
-- (void)URLSession:(NSURLSession *)session
-      webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask
- didOpenWithProtocol:(NSString *)protocol API_AVAILABLE(ios(13.0)) {
-    [self finishOpeningWebSocketTask:webSocketTask error:nil];
-}
-
-- (void)URLSession:(NSURLSession *)session
-      webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask
-  didCloseWithCode:(NSURLSessionWebSocketCloseCode)closeCode
-             reason:(NSData *)reason API_AVAILABLE(ios(13.0)) {
-    NSError *error = RPVAnisetteError(16, @"The anisette provisioning socket closed before it was ready");
-    [self finishOpeningWebSocketTask:webSocketTask error:error];
-}
-
-- (void)URLSession:(NSURLSession *)session
-              task:(NSURLSessionTask *)task
-didCompleteWithError:(NSError *)error {
-    if (error && [task isKindOfClass:[NSURLSessionWebSocketTask class]]) {
-        [self finishOpeningWebSocketTask:(NSURLSessionWebSocketTask *)task error:error];
-    }
-}
-
-- (void)openProvisioningWebSocketWithCompletion:(void (^)(NSURLSessionWebSocketTask *task, NSError *error))completion API_AVAILABLE(ios(13.0)) {
-    NSURL *URL = [NSURL URLWithString:[self.serverURL stringByAppendingString:@"/v3/provisioning_session"]];
-    NSURLComponents *components = [NSURLComponents componentsWithURL:URL resolvingAgainstBaseURL:NO];
-    components.scheme = @"wss";
-    NSURLSessionWebSocketTask *task = [self.session webSocketTaskWithURL:components.URL];
-
-    @synchronized (self) {
-        self.openingWebSocketTask = task;
-        self.webSocketOpenCompletion = completion;
-    }
-
-    [task resume];
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20.0 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        BOOL stillOpening = NO;
-        @synchronized (self) {
-            stillOpening = (task == self.openingWebSocketTask && self.webSocketOpenCompletion != nil);
-        }
-        if (!stillOpening) {
-            return;
-        }
-        NSError *timeout = [NSError errorWithDomain:NSURLErrorDomain
-                                               code:NSURLErrorTimedOut
-                                           userInfo:@{NSLocalizedDescriptionKey: @"The anisette provisioning socket timed out"}];
-        [self finishOpeningWebSocketTask:task error:timeout];
-        if (task.state == NSURLSessionTaskStateRunning) {
-            [task cancelWithCloseCode:NSURLSessionWebSocketCloseCodeGoingAway reason:nil];
-        }
-    });
 }
 
 - (NSData *)localUserUUIDData {
@@ -392,23 +847,24 @@ didCompleteWithError:(NSError *)error {
     }] resume];
 }
 
-- (void)receiveJSONFromWebSocket:(NSURLSessionWebSocketTask *)task
-                      completion:(void (^)(NSDictionary *JSON, NSError *error))completion API_AVAILABLE(ios(13.0)) {
-    [task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *message, NSError *error) {
-        if (error || !message) {
+- (void)receiveJSONFromWebSocket:(RPVWebSocketClient *)socket
+                      completion:(void (^)(NSDictionary *JSON, NSError *error))completion {
+    [socket receiveStringWithCompletion:^(NSString *message, NSError *error) {
+        NSData *data = [message dataUsingEncoding:NSUTF8StringEncoding];
+        if (error || !data) {
             completion(nil, error ?: RPVAnisetteError(5, @"The anisette provisioning session ended early"));
             return;
         }
-        NSData *data = message.data ?: [message.string dataUsingEncoding:NSUTF8StringEncoding];
-        NSDictionary *JSON = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:&error] : nil;
+        NSError *JSONError = nil;
+        NSDictionary *JSON = [NSJSONSerialization JSONObjectWithData:data options:0 error:&JSONError];
         completion([JSON isKindOfClass:[NSDictionary class]] ? JSON : nil,
-                   JSON ? nil : (error ?: RPVAnisetteError(6, @"The anisette provider returned invalid data")));
+                   [JSON isKindOfClass:[NSDictionary class]] ? nil : (JSONError ?: RPVAnisetteError(6, @"The anisette provider returned invalid data")));
     }];
 }
 
 - (void)sendJSON:(NSDictionary *)JSON
-      toWebSocket:(NSURLSessionWebSocketTask *)task
-       completion:(void (^)(NSError *error))completion API_AVAILABLE(ios(13.0)) {
+      toWebSocket:(RPVWebSocketClient *)socket
+       completion:(void (^)(NSError *error))completion {
     NSError *error = nil;
     NSData *data = [NSJSONSerialization dataWithJSONObject:JSON options:0 error:&error];
     if (!data) {
@@ -416,8 +872,7 @@ didCompleteWithError:(NSError *)error {
         return;
     }
     NSString *string = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    [task sendMessage:[[NSURLSessionWebSocketMessage alloc] initWithString:string]
-    completionHandler:completion];
+    [socket sendString:string completion:completion];
 }
 
 - (BOOL)message:(NSDictionary *)message hasResult:(NSString *)result {
@@ -425,10 +880,19 @@ didCompleteWithError:(NSError *)error {
 }
 
 - (void)performRemoteProvisioningWithSPIM:(NSData *)SPIM
-                               completion:(void (^)(NSData *provisioningInfo, NSString *routingInfo, NSError *error))completion API_AVAILABLE(ios(13.0)) {
-    [self openProvisioningWebSocketWithCompletion:^(NSURLSessionWebSocketTask *task, NSError *openError) {
-        if (openError || !task) {
-            completion(nil, nil, openError ?: RPVAnisetteError(17, @"The anisette provisioning socket did not open"));
+                               completion:(void (^)(NSData *provisioningInfo, NSString *routingInfo, NSError *error))finalCompletion {
+    NSURL *URL = [NSURL URLWithString:[self.serverURL stringByAppendingString:@"/v3/provisioning_session"]];
+    NSURLComponents *components = [NSURLComponents componentsWithURL:URL resolvingAgainstBaseURL:NO];
+    components.scheme = @"wss";
+    RPVWebSocketClient *task = [[RPVWebSocketClient alloc] initWithURL:components.URL];
+    // Every exit path closes the socket (and its thread on older systems).
+    void (^completion)(NSData *, NSString *, NSError *) = ^(NSData *provisioningInfo, NSString *routingInfo, NSError *error) {
+        [task close];
+        finalCompletion(provisioningInfo, routingInfo, error);
+    };
+    [task openWithCompletion:^(NSError *openError) {
+        if (openError) {
+            completion(nil, nil, openError);
             return;
         }
         [self receiveJSONFromWebSocket:task completion:^(NSDictionary *first, NSError *error) {
@@ -480,7 +944,6 @@ didCompleteWithError:(NSError *)error {
                                     NSString *provisioningString = final[@"adi_pb"] ?: final[@"adiPb"];
                                     NSData *provisioningInfo = [provisioningString isKindOfClass:[NSString class]] ?
                                         [[NSData alloc] initWithBase64EncodedString:provisioningString options:0] : nil;
-                                    [task cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
                                     if (error || ![self message:final hasResult:@"ProvisioningSuccess"] || !provisioningInfo) {
                                         completion(nil, nil, error ?: RPVAnisetteError(11, @"Anisette provisioning did not complete"));
                                         return;
@@ -508,11 +971,7 @@ didCompleteWithError:(NSError *)error {
             completion(nil, nil, error ?: RPVAnisetteError(12, @"Apple returned incomplete start-provisioning data"));
             return;
         }
-        if (@available(iOS 13.0, *)) {
-            [self performRemoteProvisioningWithSPIM:SPIM completion:completion];
-        } else {
-            completion(nil, nil, RPVAnisetteError(13, @"Remote anisette requires iOS 13 or newer"));
-        }
+        [self performRemoteProvisioningWithSPIM:SPIM completion:completion];
     }];
 }
 

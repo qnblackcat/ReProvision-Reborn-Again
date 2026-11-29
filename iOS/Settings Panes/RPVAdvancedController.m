@@ -204,7 +204,7 @@
     server.titleDictionary = [NSDictionary dictionaryWithObjects:serverTitles forKeys:serverValues];
     server.shortTitleDictionary = server.titleDictionary;
     [server setProperty:RPVAnisetteServerPreferenceKey forKey:@"key"];
-    [server setProperty:@"Anisette data identifies ReProvision to Apple as a Mac. Try another server if sign-in keeps failing.\n\nIf you were using Device (AuthKit), it is shown only until you pick a server. A new sign-in with it fails with error 22410." forKey:@"staticTextMessage"];
+    [server setProperty:@"Anisette data identifies ReProvision to Apple as a Mac. Try another server if sign-in keeps failing." forKey:@"staticTextMessage"];
     [array addObject:server];
 
     PSSpecifier *custom = [PSSpecifier preferenceSpecifierNamed:@"Custom" target:self set:@selector(setPreferenceValue:specifier:) get:@selector(readPreferenceValue:) detail:nil cell:PSEditTextCell edit:nil];

@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.8.4-rootful.1 (branch `ios10-13`)
+
+Rootful package for **iOS 10 to 13**. Build it with `Scripts/build-rootful.sh`.
+
+### Changes
+
+- Sign-in always uses an anisette server (Jkcoxson by default). **Device
+  (AuthKit)** is removed: Apple no longer accepts it. An old saved Device
+  (AuthKit) choice falls back to the default server.
+- The anisette server choice is available on every supported iOS version.
+- Added a WebSocket client for iOS 10 to 12, which have no system WebSocket
+  API. It is needed once per server to provision the anisette identity. iOS 13
+  keeps using the system API.
+- Added light-mode fallbacks for the system colors, navigation bar and tab bar
+  appearance, and blur style the UI uses, so the app starts on iOS 10 to 12.
+- The package no longer depends on iOS 15 and is not restricted to rootless.
+
+### Note
+
+**Not tested on a device yet.** Please report the iOS version, the jailbreak,
+and the debug log (Settings → Advanced → Debug Log) for any sign-in error.
+Servers whose certificate chain is newer than the device's trust store can fail
+on iOS 10 to 11; pick another server or a custom one in that case.
+
 ## v0.8.4-rootless.31 / v0.8.4-roothide.6
 
 ### Changes

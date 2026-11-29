@@ -71,6 +71,51 @@
 
 @end
 
+
+// iOS 10-12 do not have the dynamic system colors or the trait collection
+// interface style that the UI uses. Add light-mode equivalents at launch so the
+// same code runs there. Nothing is added on iOS 13+, which has the real ones.
+@interface RPVLegacyCompat : NSObject
+@end
+
+@implementation RPVLegacyCompat
+
++ (void)load {
+    if (@available(iOS 13.0, *)) {
+        return;
+    }
+
+    Class colorMeta = object_getClass([UIColor class]);
+    NSDictionary<NSString *, UIColor *> *colors = @{
+        @"systemBackgroundColor": [UIColor whiteColor],
+        @"systemGroupedBackgroundColor": [UIColor colorWithRed:242.0/255.0 green:242.0/255.0 blue:247.0/255.0 alpha:1.0],
+        @"tertiarySystemGroupedBackgroundColor": [UIColor whiteColor],
+        @"tertiarySystemFillColor": [UIColor colorWithRed:118.0/255.0 green:118.0/255.0 blue:128.0/255.0 alpha:0.12],
+        @"labelColor": [UIColor blackColor],
+        @"secondaryLabelColor": [UIColor colorWithRed:60.0/255.0 green:60.0/255.0 blue:67.0/255.0 alpha:0.6],
+        @"tertiaryLabelColor": [UIColor colorWithRed:60.0/255.0 green:60.0/255.0 blue:67.0/255.0 alpha:0.3],
+        @"separatorColor": [UIColor colorWithRed:60.0/255.0 green:60.0/255.0 blue:67.0/255.0 alpha:0.29],
+        @"systemBlueColor": [UIColor colorWithRed:0.0 green:122.0/255.0 blue:1.0 alpha:1.0],
+        @"systemRedColor": [UIColor colorWithRed:1.0 green:59.0/255.0 blue:48.0/255.0 alpha:1.0],
+    };
+    [colors enumerateKeysAndObjectsUsingBlock:^(NSString *name, UIColor *color, BOOL *stop) {
+        SEL selector = NSSelectorFromString(name);
+        if ([UIColor respondsToSelector:selector]) {
+            return;
+        }
+        class_addMethod(colorMeta, selector, imp_implementationWithBlock(^UIColor *(id _self) { return color; }), "@@:");
+    }];
+
+    // UITraitCollection.userInterfaceStyle appeared in iOS 12. Report light mode.
+    SEL styleSelector = NSSelectorFromString(@"userInterfaceStyle");
+    if (![UITraitCollection instancesRespondToSelector:styleSelector]) {
+        class_addMethod([UITraitCollection class], styleSelector,
+                        imp_implementationWithBlock(^NSInteger(id _self) { return 1; }), "q@:");
+    }
+}
+
+@end
+
 @implementation AppDelegate
 
 - (void)_configureAdaptiveAppearance {
@@ -82,26 +127,29 @@
     self.window.tintColor = accentColor;
     self.window.backgroundColor = [UIColor systemBackgroundColor];
 
-    UINavigationBarAppearance *navigationAppearance = [[UINavigationBarAppearance alloc] init];
-    [navigationAppearance configureWithDefaultBackground];
-    navigationAppearance.backgroundColor = [UIColor systemBackgroundColor];
-    navigationAppearance.titleTextAttributes = @{ NSForegroundColorAttributeName: [UIColor labelColor] };
-    navigationAppearance.largeTitleTextAttributes = @{ NSForegroundColorAttributeName: [UIColor labelColor] };
-
     UINavigationBar *navigationBar = [UINavigationBar appearance];
     navigationBar.tintColor = accentColor;
-    navigationBar.standardAppearance = navigationAppearance;
-    navigationBar.compactAppearance = navigationAppearance;
-    navigationBar.scrollEdgeAppearance = navigationAppearance;
-
-    UITabBarAppearance *tabAppearance = [[UITabBarAppearance alloc] init];
-    [tabAppearance configureWithDefaultBackground];
-    tabAppearance.backgroundColor = [UIColor systemBackgroundColor];
 
     UITabBar *tabBar = [UITabBar appearance];
     tabBar.tintColor = accentColor;
-    tabBar.standardAppearance = tabAppearance;
-    tabBar.scrollEdgeAppearance = tabAppearance;
+
+    // The appearance objects only exist on iOS 13+.
+    if (@available(iOS 13.0, *)) {
+        UINavigationBarAppearance *navigationAppearance = [[UINavigationBarAppearance alloc] init];
+        [navigationAppearance configureWithDefaultBackground];
+        navigationAppearance.backgroundColor = [UIColor systemBackgroundColor];
+        navigationAppearance.titleTextAttributes = @{ NSForegroundColorAttributeName: [UIColor labelColor] };
+        navigationAppearance.largeTitleTextAttributes = @{ NSForegroundColorAttributeName: [UIColor labelColor] };
+        navigationBar.standardAppearance = navigationAppearance;
+        navigationBar.compactAppearance = navigationAppearance;
+        navigationBar.scrollEdgeAppearance = navigationAppearance;
+
+        UITabBarAppearance *tabAppearance = [[UITabBarAppearance alloc] init];
+        [tabAppearance configureWithDefaultBackground];
+        tabAppearance.backgroundColor = [UIColor systemBackgroundColor];
+        tabBar.standardAppearance = tabAppearance;
+        tabBar.scrollEdgeAppearance = tabAppearance;
+    }
 
     [UITableView appearance].backgroundColor = [UIColor systemGroupedBackgroundColor];
 }
