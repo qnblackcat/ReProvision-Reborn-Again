@@ -114,9 +114,12 @@
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
 
-    if (!previousTraitCollection ||
-        [self.traitCollection hasDifferentColorAppearanceComparedToTraitCollection:previousTraitCollection]) {
-        [self _updateTopBackgroundForCurrentAppearance];
+    // Dark mode (and this API) only exist on iOS 13+.
+    if (@available(iOS 13.0, *)) {
+        if (!previousTraitCollection ||
+            [self.traitCollection hasDifferentColorAppearanceComparedToTraitCollection:previousTraitCollection]) {
+            [self _updateTopBackgroundForCurrentAppearance];
+        }
     }
 }
 

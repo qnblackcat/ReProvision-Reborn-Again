@@ -168,6 +168,21 @@ static NSString *RPVDiagnosticAuthMode(id value) {
     return @"other";
 }
 
+// -[NSHTTPURLResponse valueForHTTPHeaderField:] needs iOS 13; older systems
+// only have allHeaderFields, whose key case varies.
+static NSString *RPVHTTPHeaderValue(NSHTTPURLResponse *response, NSString *name) {
+    if (@available(iOS 13.0, *)) {
+        return [response valueForHTTPHeaderField:name];
+    }
+    for (id key in response.allHeaderFields) {
+        if ([key isKindOfClass:NSString.class] && [(NSString *)key caseInsensitiveCompare:name] == NSOrderedSame) {
+            id value = response.allHeaderFields[key];
+            return [value isKindOfClass:NSString.class] ? value : nil;
+        }
+    }
+    return nil;
+}
+
 static NSDictionary *RPVDiagnosticFieldTypes(NSDictionary *dictionary, NSArray<NSString *> *keys) {
     NSMutableDictionary *types = [NSMutableDictionary dictionary];
     for (NSString *key in keys) types[key] = RPVDiagnosticType(dictionary[key]);
@@ -925,7 +940,7 @@ static NSString *RPVNormalizedVerificationCode(NSString *code) {
             }
         }
         NSTimeInterval delay = (NSTimeInterval)(1UL << MIN(attempt - 1, (NSUInteger)3));
-        NSString *retryAfter = [http valueForHTTPHeaderField:@"Retry-After"];
+        NSString *retryAfter = RPVHTTPHeaderValue(http, @"Retry-After");
         if (retryAfter.length) {
             NSScanner *scanner = [NSScanner scannerWithString:retryAfter];
             long long seconds = 0;
@@ -1009,13 +1024,13 @@ static NSString *RPVNormalizedVerificationCode(NSString *code) {
             summary[@"response_url_matches_request"] = @([response.URL isEqual:request.URL]);
             summary[@"response_https"] = @([response.URL.scheme isEqualToString:@"https"]);
             NSHTTPURLResponse *http = [response isKindOfClass:NSHTTPURLResponse.class] ? (id)response : nil;
-            summary[@"set_cookie_present"] = @([http valueForHTTPHeaderField:@"Set-Cookie"] != nil);
-            summary[@"www_authenticate_present"] = @([http valueForHTTPHeaderField:@"WWW-Authenticate"] != nil);
-            summary[@"via_header_present"] = @([http valueForHTTPHeaderField:@"Via"] != nil);
-            NSString *server = [[http valueForHTTPHeaderField:@"Server"] lowercaseString];
+            summary[@"set_cookie_present"] = @(RPVHTTPHeaderValue(http, @"Set-Cookie") != nil);
+            summary[@"www_authenticate_present"] = @(RPVHTTPHeaderValue(http, @"WWW-Authenticate") != nil);
+            summary[@"via_header_present"] = @(RPVHTTPHeaderValue(http, @"Via") != nil);
+            NSString *server = [RPVHTTPHeaderValue(http, @"Server") lowercaseString];
             summary[@"server_family"] = !server ? @"missing" : [server containsString:@"apple"] ? @"apple"
                 : [server containsString:@"nginx"] ? @"nginx" : [server containsString:@"envoy"] ? @"envoy" : @"other";
-            NSString *retryAfter = [http valueForHTTPHeaderField:@"Retry-After"];
+            NSString *retryAfter = RPVHTTPHeaderValue(http, @"Retry-After");
             summary[@"retry_after_present"] = @(retryAfter != nil);
             long long delay = 0;
             NSScanner *scanner = [NSScanner scannerWithString:retryAfter ?: @""];
