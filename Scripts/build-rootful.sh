@@ -2,8 +2,8 @@
 
 set -eu
 
-# Rootful package for iOS 10-13. It reuses the rootless build (same sources,
-# same upstream UI resources) with a 10.0 deployment target, then repackages
+# Rootful package for iOS 11-13. It reuses the rootless build (same sources,
+# same upstream UI resources) with an 11.0 deployment target, then repackages
 # the binaries with rootful paths (/Applications, /usr/libexec,
 # /Library/LaunchDaemons) from the iOS/Package template.
 
@@ -19,7 +19,7 @@ if [ -z "$THEOS_ROOT" ]; then
 fi
 
 if [ "${ROOTFUL_SKIP_BUILD:-0}" != "1" ]; then
-	ROOTLESS_DEPLOYMENT_TARGET=10.0 ROOTLESS_SKIP_PACKAGE=1 "$PROJECT_DIR/Scripts/build-rootless.sh"
+	ROOTLESS_DEPLOYMENT_TARGET=11.0 ROOTLESS_SKIP_PACKAGE=1 "$PROJECT_DIR/Scripts/build-rootless.sh"
 fi
 
 for required in "$ROOTLESS_TREE/Applications/ReProvision.app/ReProvision" "$ROOTLESS_TREE/usr/libexec/reprovisiond"; do

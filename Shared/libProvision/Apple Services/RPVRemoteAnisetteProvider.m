@@ -107,7 +107,7 @@ static NSString *const RPVWebSocketGUID = @"258EAFA5-E914-47DA-95CA-C5AB0DC85B11
     NSURLSession *_session;
     id _task;
 
-    // iOS 10-12. Everything below is only touched on _thread.
+    // iOS 11-12. Everything below is only touched on _thread.
     NSThread *_thread;
     volatile BOOL _stop;
     NSInputStream *_input;
@@ -622,9 +622,7 @@ didCompleteWithError:(NSError *)error {
         NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         configuration.timeoutIntervalForRequest = 20.0;
         configuration.timeoutIntervalForResource = 60.0;
-        if (@available(iOS 11.0, *)) {
-            configuration.waitsForConnectivity = YES;
-        }
+        configuration.waitsForConnectivity = YES;
         self.session = [NSURLSession sessionWithConfiguration:configuration delegate:nil delegateQueue:nil];
 
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -672,7 +670,7 @@ didCompleteWithError:(NSError *)error {
 }
 
 + (BOOL)supportsServerSelection {
-    // This branch targets iOS 10-13, where the device's own AuthKit anisette is
+    // This branch targets iOS 11-13, where the device's own AuthKit anisette is
     // no longer accepted by Apple, so a server is always used.
     return YES;
 }

@@ -72,7 +72,7 @@
 @end
 
 
-// iOS 10-12 do not have the dynamic system colors or the trait collection
+// iOS 11-12 do not have the dynamic system colors or the trait collection
 // interface style that the UI uses. Add light-mode equivalents at launch so the
 // same code runs there. Nothing is added on iOS 13+, which has the real ones.
 @interface RPVLegacyCompat : NSObject

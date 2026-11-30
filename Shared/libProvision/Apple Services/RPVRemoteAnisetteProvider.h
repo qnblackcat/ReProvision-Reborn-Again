@@ -62,7 +62,7 @@ extern NSString *const RPVAnisetteDefaultServer;
 + (BOOL)usesDeviceAnisette;
 
 /**
- YES when this build signs in with a remote anisette server (always, on iOS 10-13).
+ YES when this build signs in with a remote anisette server (always, on iOS 11-13).
  */
 + (BOOL)supportsServerSelection;
 
