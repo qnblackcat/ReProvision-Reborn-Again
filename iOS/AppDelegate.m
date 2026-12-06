@@ -11,7 +11,9 @@
 #import "RPVDaemonProtocol.h"
 #import "RPVNotificationManager.h"
 #import "RPVResources.h"
+#import "../Shared/include/RPVNetworkPath.h"
 
+#import "RPVApplication.h"
 #import "RPVApplicationDatabase.h"
 #import "RPVApplicationDetailController.h"
 #import "RPVIpaBundleApplication.h"
@@ -66,6 +68,7 @@
 @property (nonatomic, readwrite) BOOL applicationIsActive;
 @property (nonatomic, readwrite) BOOL pendingDaemonConnectionAlert;
 @property (nonatomic, readwrite) BOOL applicationSigningReportedPerAppError;
+@property (nonatomic, readwrite) BOOL daemonSigningInFlight;
 @property (nonatomic) UIAlertController *loadingAlertVC;
 @property (nonatomic, readwrite) BOOL loadingAlertDismissRequested;
 
@@ -226,6 +229,7 @@ performFetchWithCompletionHandler:(void (^)(UIBackgroundFetchResult result))comp
     NSLog(@"*** [ReProvision] :: applicationDidBecomeActive");
 
     self.applicationIsActive = YES;
+    [self _publishEarliestExpiryToDaemon];
     if (!self.daemonConnection && !self.daemonReconnectScheduled) {
         self.daemonReconnectAttempt = 0;
         [self _setupDameonConnection];
@@ -519,7 +523,10 @@ performFetchWithCompletionHandler:(void (^)(UIBackgroundFetchResult result))comp
         applicationName = bundleIdentifier.length > 0 ? bundleIdentifier : @"Unknown application";
     }
     NSString *errorDescription = error.localizedDescription.length > 0 ? error.localizedDescription : @"An unknown signing error occurred.";
-    [[RPVNotificationManager sharedInstance] sendNotificationWithTitle:@"Error" body:[NSString stringWithFormat:@"For '%@':\n%@", applicationName, errorDescription] isDebugMessage:NO isUrgentMessage:YES andNotificationID:nil];
+    // A background pass that failed only because of the network is retried by the daemon; stay quiet.
+    if (!(self.daemonSigningInFlight && RPVErrorIsNetworkFailure(error))) {
+        [[RPVNotificationManager sharedInstance] sendNotificationWithTitle:@"Error" body:[NSString stringWithFormat:@"For '%@':\n%@", applicationName, errorDescription] isDebugMessage:NO isUrgentMessage:YES andNotificationID:nil];
+    }
 
     // Ensure the UI goes back to when signing was not occuring
     NSMutableDictionary *userInfo = [NSMutableDictionary dictionary];
@@ -538,6 +545,7 @@ performFetchWithCompletionHandler:(void (^)(UIBackgroundFetchResult result))comp
         return;
     NSLog(@"Completed signing, with error: %@", error);
     [[NSNotificationCenter defaultCenter] postNotificationName:@"jp.soh.reprovision/signingComplete" object:nil];
+    [self _publishEarliestExpiryToDaemon];
 
     // Display any errors if needed.
     if (error) {
@@ -547,7 +555,8 @@ performFetchWithCompletionHandler:(void (^)(UIBackgroundFetchResult result))comp
                 break;
             default:
                 // The per-application notification already contains this error.
-                if (!self.applicationSigningReportedPerAppError) {
+                if (!self.applicationSigningReportedPerAppError &&
+                    !(self.daemonSigningInFlight && RPVErrorIsNetworkFailure(error))) {
                     [[RPVNotificationManager sharedInstance] sendNotificationWithTitle:@"Error" body:error.localizedDescription isDebugMessage:NO isUrgentMessage:YES andNotificationID:nil];
                 }
                 break;
@@ -909,6 +918,7 @@ performFetchWithCompletionHandler:(void (^)(UIBackgroundFetchResult result))comp
     }
 
     // Start a background sign
+    self.daemonSigningInFlight = YES;
     UIApplication *application = [UIApplication sharedApplication];
     __block BOOL backgroundRequestFinished = NO;
     UIBackgroundTaskIdentifier __block bgTask = [application beginBackgroundTaskWithName:@"ReProvision Background Signing" expirationHandler:^{
@@ -929,7 +939,10 @@ performFetchWithCompletionHandler:(void (^)(UIBackgroundFetchResult result))comp
         if (completesDebuggingRequest)
             [self _completeDebugBackgroundSigningRequestWithError:signingError];
 
+        [self _reportBackgroundSigningResult:signingError];
+
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            self.daemonSigningInFlight = NO;
             if (backgroundRequestFinished)
                 return;
             backgroundRequestFinished = YES;
@@ -942,6 +955,36 @@ performFetchWithCompletionHandler:(void (^)(UIBackgroundFetchResult result))comp
             }
         });
     }];
+}
+
+/// Tells the daemon whether this pass failed only because of the network, so it can wait for
+/// connectivity (or back off) instead of sleeping a full interval. After three network failures
+/// in a row the user is told once.
+- (void)_reportBackgroundSigningResult:(NSError *)signingError {
+    static NSString *const failureCountKey = @"consecutiveNetworkFailures";
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    BOOL networkFailure = RPVErrorIsNetworkFailure(signingError);
+
+    if (networkFailure) {
+        NSInteger count = [defaults integerForKey:failureCountKey] + 1;
+        [defaults setInteger:count forKey:failureCountKey];
+        if (count == 3) {
+            [self _sendBackgroundedNotificationWithTitle:@"No Network"
+                                                    body:@"Re-signing is waiting for a network connection and will resume automatically."
+                                                 isDebug:NO
+                                                isUrgent:YES
+                                      withNotificationID:@"noNetwork"];
+        }
+    } else {
+        [defaults removeObjectForKey:failureCountKey];
+    }
+
+    @try {
+        [[self.daemonConnection remoteObjectProxy] applicationDidCompleteBackgroundSigningWithNetworkFailure:networkFailure];
+    } @catch (NSException *exception) {
+        // Without the report the daemon simply waits for its normal interval.
+        NSLog(@"*** [ReProvision] :: Could not report signing result to the daemon: %@", exception);
+    }
 }
 
 - (void)daemonDidRequestCredentialsCheck {
@@ -1092,6 +1135,33 @@ performFetchWithCompletionHandler:(void (^)(UIBackgroundFetchResult result))comp
 
     for (void (^handler)(NSError *) in completionHandlers)
         handler(error);
+}
+
+/// Publishes the soonest expiry among the managed apps so the daemon can sleep until the first
+/// check of the next renewal cycle instead of waking every heartbeat.
+- (void)_publishEarliestExpiryToDaemon {
+    NSString *teamID = [RPVResources getTeamID];
+    if (teamID.length == 0)
+        return;
+
+    NSMutableArray *applications = [NSMutableArray array];
+    NSDate *farFuture = [NSDate dateWithTimeIntervalSinceNow:60.0 * 60.0 * 24.0 * 365.0 * 10.0];
+    if (![[RPVApplicationDatabase sharedInstance] getApplicationsWithExpiryDateBefore:&applications andAfter:nil date:farFuture forTeamID:teamID])
+        return;
+
+    // No managed apps means nothing to renew; the daemon still caps how long it sleeps.
+    NSDate *earliest = [NSDate distantFuture];
+    for (RPVApplication *application in applications) {
+        NSDate *expiry = [application applicationExpiryDate];
+        if (expiry && [expiry compare:earliest] == NSOrderedAscending)
+            earliest = expiry;
+    }
+
+    NSDate *published = [[NSUserDefaults standardUserDefaults] objectForKey:@"earliestExpiryDate"];
+    if ([published isKindOfClass:[NSDate class]] && [published isEqualToDate:earliest])
+        return;
+
+    [RPVResources setPreferenceValue:earliest forKey:@"earliestExpiryDate" withNotification:nil];
 }
 
 - (void)requestPreferencesUpdate {

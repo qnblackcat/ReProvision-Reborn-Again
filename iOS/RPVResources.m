@@ -68,7 +68,8 @@ static dispatch_once_t nanoRegistryOnceToken;
 }
 
 + (BOOL)shouldForceResign {
-    id value = [self preferenceValueForKey:@"shouldForceResign"];
+    // Must match the key the Advanced settings switch writes.
+    id value = [self preferenceValueForKey:@"forceResign"];
     return value ? [value boolValue] : YES;
 }
 
