@@ -1,5 +1,63 @@
 # Changelog
 
+## v0.8.4-rootless.32 / v0.8.4-roothide.7
+
+### Battery life
+
+Automatic re-signing now does far less work while nothing needs signing.
+
+- **Sleeps until the first check is actually needed.** Before, the background
+  daemon woke the device every heartbeat (every 2 hours by default) to look for
+  expiring apps, even when none were close. With a 7-day certificate and the
+  default 2-day threshold, that is about 60 wake-ups per cycle that could never
+  find anything to do. ReProvision now remembers when your soonest app
+  expires and sleeps until **expiry − threshold − 12 hours**. From that point
+  it checks at your chosen interval until the app has been renewed, so the
+  renewal itself is not delayed. The 12-hour margin leaves room to retry if the
+  device is off or offline at that moment.
+- **No more wake-ups while nothing is due.** To run while the screen is off,
+  ReProvision asks the system to wake the device at the next check. That alarm
+  used to be set again for every interval, so the device was woken every few
+  hours just to find nothing to do. It is now set once for the first check of
+  the cycle and not again until then.
+- **Quieter wake alarm.** The wake request is no longer marked as user-visible
+  (like a clock alarm) and allows up to 5 minutes of leeway, so the system can
+  merge it with wake-ups it was already going to do.
+- **Nothing is skipped by mistake.** The soonest expiry is read from each app's
+  own provisioning profile and refreshed whenever you open ReProvision and
+  after every signing run. Changing the *Re-sign Applications When* threshold
+  re-plans the schedule immediately. The daemon never sleeps longer than 48
+  hours, and falls back to the normal interval if it has no expiry date yet, so
+  a stale or missing value costs at most a little battery, never a missed
+  renewal.
+- **No wasted runs without a network.** If a check is due while the device is
+  offline, ReProvision no longer launches itself just to fail and wait for the
+  next interval. It waits for the network to come back, lets the connection
+  settle for 10 seconds, then signs. If the network looks fine but Apple cannot
+  be reached (captive Wi-Fi, outage), it retries after 5, 15, 30 and then 60
+  minutes, never longer than your interval.
+
+### Other changes
+
+- Background re-signing that fails only because of the network no longer shows
+  an **Error** notification. After three failures in a row you get a single
+  **No Network** notification. Manual re-signing still shows errors as before.
+- Re-signing now waits up to 20 seconds for the network before giving up, which
+  helps right after the device wakes and Wi-Fi is still reconnecting.
+- Fixed the **Force Re-sign** switch in **Settings → Advanced** doing nothing.
+  The switch and the signing code used different setting names, so the code
+  always behaved as if it were on. If you had turned it off, ReProvision will
+  now leave your AltStore certificate alone, as intended.
+
+### Note
+
+Open ReProvision once after updating so it can tell the daemon when your apps
+expire; until then the daemon keeps using the regular interval. The new
+schedule has not been measured on a device yet, so the battery gain is
+expected rather than measured: it depends on how many apps you sign and how
+often you check. Please report if the device does not wake on time with the
+screen off.
+
 ## v0.8.4-rootless.31 / v0.8.4-roothide.6
 
 ### Changes
