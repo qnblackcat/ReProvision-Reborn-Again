@@ -271,7 +271,11 @@ static void RPV2FADiagnosticLog(NSString *event, NSDictionary *fields) {
 
         NSDictionary *attributes = [fileManager attributesOfItemAtPath:logPath error:nil];
         if ([attributes fileSize] > RPV2FADiagnosticsMaximumBytes) {
-            [fileManager removeItemAtPath:logPath error:nil];
+            // Keep one previous log (same size cap) so a rare error is not lost when the file rolls over.
+            NSString *previousLogPath = [logPath stringByAppendingString:@".old"];
+            [fileManager removeItemAtPath:previousLogPath error:nil];
+            if (![fileManager moveItemAtPath:logPath toPath:previousLogPath error:nil])
+                [fileManager removeItemAtPath:logPath error:nil];
         }
 
         NSFileHandle *fileHandle = [NSFileHandle fileHandleForWritingAtPath:logPath];
@@ -590,7 +594,9 @@ static NSString *RPVNormalizedVerificationCode(NSString *code) {
         NSArray *paths = @[RPV2FADiagnosticsResolvedLogPath(), RPV2FADiagnosticsLogPath,
                            documents ? [documents stringByAppendingPathComponent:RPV2FADiagnosticsLogPath.lastPathComponent] : @""];
         for (NSString *path in paths) {
-            if (path.length > 0) [fileManager removeItemAtPath:path error:nil];
+            if (path.length == 0) continue;
+            [fileManager removeItemAtPath:path error:nil];
+            [fileManager removeItemAtPath:[path stringByAppendingString:@".old"] error:nil];
         }
     }
 }
