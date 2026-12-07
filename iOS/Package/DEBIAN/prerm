@@ -3,6 +3,13 @@
 echo "Unloading daemon"
 
 if [ "$1" = remove ] || [ "$1" = purge ]; then
+    # Remove the sign-in debug log, its rolled-over copy, and the fallback copies
+    # in the app container.
+    LOG_NAME="ReProvision-2FA-Debug.log"
+    CONTAINER="/var/mobile/Library/Application Support/Containers/jp.soh.reprovision.ios/Documents"
+    rm -f -- "/var/mobile/Documents/${LOG_NAME}" "/var/mobile/Documents/${LOG_NAME}.old" \
+        "${CONTAINER}/${LOG_NAME}" "${CONTAINER}/${LOG_NAME}.old"
+
     /bin/launchctl unload /Library/LaunchDaemons/jp.soh.reprovisiond.plist 2>/dev/null || /sbin/launchctl unload /Library/LaunchDaemons/jp.soh.reprovisiond.plist
 fi
 

@@ -11,6 +11,7 @@
 #import <notify.h>
 #import "Headers/IOKit/pwr_mgt/IOPMLibPrivate.h"
 #import "RPVApplicationProtocol.h"
+#import "../include/RPVNetworkPath.h"
 
 #if TARGET_OS_TV
 #define APPLICATION_IDENTIFIER "jp.soh.reprovision.tvos"
@@ -100,6 +101,13 @@ typedef enum : NSUInteger {
 @property (nonatomic, readwrite) NSUInteger xpcConnectionGeneration;
 @property (nonatomic, strong) NSMutableArray *pendingXpcConnectionQueue;
 
+// Network awareness: when a signing pass is due without a network, wait for it instead of retrying blindly.
+@property (nonatomic, strong) id networkMonitor;
+@property (nonatomic, readwrite) BOOL networkReachable;
+@property (nonatomic, readwrite) BOOL signingPendingForNetwork;
+@property (nonatomic, strong) NSTimer *networkSettleTimer;
+@property (nonatomic, readwrite) NSUInteger networkRetryAttempt;
+
 @end
 
 @implementation RPVDaemonListener
@@ -108,6 +116,14 @@ typedef enum : NSUInteger {
 static const NSUInteger RPVMaximumBackgroundLaunchRetries = 5;
 static const NSTimeInterval RPVSigningAssertionFallbackInterval = 300.0;
 #endif
+
+// The first check of a renewal cycle happens this long before an app reaches its re-sign threshold.
+static const NSTimeInterval RPVSigningLeadTime = 12 * 60 * 60;
+// Never sleep longer than this between checks, so stale expiry data corrects itself.
+static const NSTimeInterval RPVMaximumSigningSleep = 48 * 60 * 60;
+
+// How long the network must stay up before a deferred signing pass starts (ignores flapping Wi-Fi).
+static const NSTimeInterval RPVNetworkSettleInterval = 10.0;
 
 - (void)_performOnMainThread:(dispatch_block_t)block {
     if ([NSThread isMainThread]) {
@@ -181,8 +197,99 @@ static const NSTimeInterval RPVSigningAssertionFallbackInterval = 300.0;
     self.updateQueuedForUnlock = NO;
     self.displayState = YES;
 
+    // Assume the network is up until the monitor reports otherwise.
+    self.networkReachable = YES;
+    [self _startNetworkMonitor];
+
     // Load from disk the next fire date, and adjust signing timer for that
     [self _startSigningTimer];
+}
+
+- (int)_resignThresholdDays {
+    id value = [self.settings objectForKey:@"thresholdForResigning"];
+    return value ? [value intValue] : 2;
+}
+
+/// When no app is anywhere near its re-sign window, how long the daemon may sleep before the
+/// first check of the next cycle. Returns 0 when there is nothing to skip (unknown expiry, or
+/// already inside the window), in which case the normal heartbeat applies.
+///
+/// First check = expiry - threshold - 12h; after that the daemon checks every heartbeat until
+/// the app has been renewed.
+- (NSTimeInterval)_farSleepInterval {
+    NSDate *expiry = [self getPreferenceKey:@"earliestExpiryDate"];
+    if (![expiry isKindOfClass:[NSDate class]])
+        return 0;
+
+    NSTimeInterval lead = [self _resignThresholdDays] * 24.0 * 60.0 * 60.0 + RPVSigningLeadTime;
+    NSTimeInterval untilFirstCheck = [[expiry dateByAddingTimeInterval:-lead] timeIntervalSinceNow];
+
+    if (untilFirstCheck <= [self heartbeatTimerInterval])
+        return 0;
+
+    return MIN(untilFirstCheck, RPVMaximumSigningSleep);
+}
+
+/// The interval to wait after a signing pass has been started.
+- (NSTimeInterval)_regularSigningInterval {
+    NSTimeInterval sleep = [self _farSleepInterval];
+    return sleep > 0 ? sleep : [self heartbeatTimerInterval];
+}
+
+- (void)_startNetworkMonitor {
+    __weak RPVDaemonListener *weakSelf = self;
+    dispatch_queue_t queue = dispatch_queue_create("jp.soh.reprovisiond.network", DISPATCH_QUEUE_SERIAL);
+    self.networkMonitor = RPVNetworkPathMonitorStart(queue, ^(BOOL reachable) {
+        [weakSelf _performOnMainThread:^{
+            [weakSelf _networkReachabilityDidChange:reachable];
+        }];
+    });
+
+    if (!self.networkMonitor)
+        NSLog(@"*** [reprovisiond] :: Network monitor unavailable; assuming the network is always up.");
+}
+
+- (void)_networkReachabilityDidChange:(BOOL)reachable {
+    NSAssert([NSThread isMainThread], @"Network state must be handled on the daemon main thread");
+
+    if (reachable == self.networkReachable)
+        return;
+
+    self.networkReachable = reachable;
+    NSLog(@"*** [reprovisiond] :: Network is now %@", reachable ? @"reachable" : @"unreachable");
+
+    [self.networkSettleTimer invalidate];
+    self.networkSettleTimer = nil;
+
+    if (!reachable || !self.signingPendingForNetwork)
+        return;
+
+    // Wait for the connection to stay up before signing, so a flapping link doesn't waste a pass.
+    self.networkSettleTimer = [NSTimer timerWithTimeInterval:RPVNetworkSettleInterval target:self selector:@selector(_networkSettleTimerDidFire:) userInfo:nil repeats:NO];
+    [[NSRunLoop mainRunLoop] addTimer:self.networkSettleTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)_networkSettleTimerDidFire:(NSTimer *)timer {
+    self.networkSettleTimer = nil;
+
+    if (!self.networkReachable || !self.signingPendingForNetwork)
+        return;
+
+    self.signingPendingForNetwork = NO;
+
+    if (![self shouldAutomaticallyResign])
+        return;
+
+    NSLog(@"*** [reprovisiond] :: Network is back: running the deferred signing pass.");
+    [self _initiateNewSigningRoutine];
+    [self _restartSigningTimerWithInterval:[self _regularSigningInterval]];
+}
+
+/// Delay before retrying when the network looks up but signing still failed (captive portal, Apple outage).
+- (NSTimeInterval)_networkRetryDelayForAttempt:(NSUInteger)attempt {
+    static const NSTimeInterval delays[] = {5 * 60, 15 * 60, 30 * 60, 60 * 60};
+    NSTimeInterval delay = delays[MIN(attempt, (NSUInteger)3)];
+    return MIN(delay, [self heartbeatTimerInterval]);
 }
 
 - (void)_startSigningTimer {
@@ -195,7 +302,7 @@ static const NSTimeInterval RPVSigningAssertionFallbackInterval = 300.0;
     }
 
     NSDate *nextFireDate = [self getPreferenceKey:@"nextFireDate"];
-    NSTimeInterval nextFireInterval = [self heartbeatTimerInterval];
+    NSTimeInterval nextFireInterval = [self _regularSigningInterval];
 
     NSLog(@"*** [reprovisiond] :: DEBUG :: Got stored fire date: %@", nextFireDate);
 
@@ -270,7 +377,12 @@ static const NSTimeInterval RPVSigningAssertionFallbackInterval = 300.0;
     CFMutableDictionaryRef scheduleDict = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     CFDictionaryAddValue(scheduleDict, CFSTR(kIOPMPowerEventTimeKey), (__bridge CFDateRef)[wakeTime dateByAddingTimeInterval:5]);
     CFDictionaryAddValue(scheduleDict, CFSTR(kIOPMPowerEventAppNameKey), CFSTR("jp.soh.reprovisiond"));
-    CFDictionaryAddValue(scheduleDict, CFSTR(kIOPMPowerEventUserVisible), kCFBooleanTrue);
+    // Behave like the system's own background wakes: not an alarm, and free to coalesce.
+    CFDictionaryAddValue(scheduleDict, CFSTR(kIOPMPowerEventUserVisible), kCFBooleanFalse);
+    int leewaySeconds = 300;
+    CFNumberRef leeway = CFNumberCreate(NULL, kCFNumberIntType, &leewaySeconds);
+    CFDictionaryAddValue(scheduleDict, CFSTR(kIOPMPowerEventLeewayKey), leeway);
+    CFRelease(leeway);
 
     ret = IOPMRequestSysWake(scheduleDict);
     if (ret == kIOReturnSuccess)
@@ -346,7 +458,7 @@ static const NSTimeInterval RPVSigningAssertionFallbackInterval = 300.0;
     BOOL isInLPM = [[NSProcessInfo processInfo] isLowPowerModeEnabled];
     if (isInLPM && ![self canSignInLowPowerMode]) {
         NSLog(@"*** [reprovisiond] :: Signing skipped: in Low Power Mode, and user set to not sign.");
-        [self _restartSigningTimerWithInterval:[self heartbeatTimerInterval]];
+        [self _restartSigningTimerWithInterval:[self _regularSigningInterval]];
         return;
     }
 
@@ -358,11 +470,20 @@ static const NSTimeInterval RPVSigningAssertionFallbackInterval = 300.0;
         return;
     }
 
+    if (!self.networkReachable) {
+        // Don't launch the app just to fail: wait for the monitor to report the network back.
+        NSLog(@"*** [reprovisiond] :: Signing due but there is no network; waiting for connectivity.");
+        self.signingPendingForNetwork = YES;
+        [self _restartSigningTimerWithInterval:[self _regularSigningInterval]];
+        return;
+    }
+
     NSLog(@"*** [reprovisiond] :: Signing timer fired: update now");
+    self.signingPendingForNetwork = NO;
     [self _initiateNewSigningRoutine];
 
     // Restart the timer with the full duration.
-    [self _restartSigningTimerWithInterval:[self heartbeatTimerInterval]];
+    [self _restartSigningTimerWithInterval:[self _regularSigningInterval]];
 }
 
 - (void)_initiateNewSigningRoutine {
@@ -687,7 +808,7 @@ static const NSTimeInterval RPVSigningAssertionFallbackInterval = 300.0;
         }
 
         // Restart timer now with full duration!
-        [self _restartSigningTimerWithInterval:[self heartbeatTimerInterval]];
+        [self _restartSigningTimerWithInterval:[self _regularSigningInterval]];
     }
 
     // Handle launching the app for credentials checks after SpringBoard launches
@@ -888,6 +1009,37 @@ static const NSTimeInterval RPVSigningAssertionFallbackInterval = 300.0;
     [self _aquireApplicationBackgroundAssertion];
 }
 
+- (void)applicationDidCompleteBackgroundSigningWithNetworkFailure:(BOOL)networkFailure {
+    if (![NSThread isMainThread]) {
+        __weak RPVDaemonListener *weakSelf = self;
+        [self _performOnMainThread:^{
+            [weakSelf applicationDidCompleteBackgroundSigningWithNetworkFailure:networkFailure];
+        }];
+        return;
+    }
+
+    if (!networkFailure) {
+        self.networkRetryAttempt = 0;
+        return;
+    }
+
+    if (![self shouldAutomaticallyResign])
+        return;
+
+    if (!self.networkReachable) {
+        // The network dropped: wait for the monitor instead of polling.
+        NSLog(@"*** [reprovisiond] :: Signing failed without a network; waiting for connectivity.");
+        self.signingPendingForNetwork = YES;
+        return;
+    }
+
+    // The network looks up but requests still fail, so no event will arrive. Back off and retry.
+    NSTimeInterval delay = [self _networkRetryDelayForAttempt:self.networkRetryAttempt];
+    self.networkRetryAttempt++;
+    NSLog(@"*** [reprovisiond] :: Signing failed despite a network; retrying in %.0f minutes (attempt %lu).", delay / 60.0, (unsigned long)self.networkRetryAttempt);
+    [self _restartSigningTimerWithInterval:delay];
+}
+
 - (void)applicationRequestsDebuggingBackgroundSigning {
     NSLog(@"*** [reprovisiond] :: applicationRequestsDebuggingBackgroundSigning recieved.");
 
@@ -918,7 +1070,23 @@ static const NSTimeInterval RPVSigningAssertionFallbackInterval = 300.0;
     if (!newAutomaticResign) {
         [self.signingTimer invalidate];
         self.signingTimer = nil;
+        self.signingPendingForNetwork = NO;
         [self _cancelAllWakeTimer];
+        return;
+    }
+
+    // Nothing is near its re-sign window: sleep until the first check of the next cycle.
+    NSTimeInterval farSleep = [self _farSleepInterval];
+    if (farSleep > 0) {
+        NSLog(@"*** [reprovisiond] :: No app needs checking for %.1f hours.", farSleep / 3600.0);
+        [self _restartSigningTimerWithInterval:farSleep];
+        return;
+    }
+
+    // An app moved into its window (or the threshold changed) while a long sleep was scheduled.
+    NSDate *scheduledFireDate = [self getPreferenceKey:@"nextFireDate"];
+    if (scheduledFireDate && [scheduledFireDate timeIntervalSinceNow] > newInterval + 1.0) {
+        [self _restartSigningTimerWithInterval:newInterval];
         return;
     }
 
