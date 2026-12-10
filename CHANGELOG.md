@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.8.4-rootless.32 / v0.8.4-roothide.7
+## v0.8.5
 
 ### Battery life
 
@@ -21,8 +21,7 @@ Automatic re-signing now does far less work while nothing needs signing.
   hours just to find nothing to do. It is now set once for the first check of
   the cycle and not again until then.
 - **Quieter wake alarm.** The wake request is no longer marked as user-visible
-  (like a clock alarm) and allows up to 5 minutes of leeway, so the system can
-  merge it with wake-ups it was already going to do.
+  (like a clock alarm).
 - **Nothing is skipped by mistake.** The soonest expiry is read from each app's
   own provisioning profile and refreshed whenever you open ReProvision and
   after every signing run. Changing the *Re-sign Applications When* threshold
@@ -37,6 +36,20 @@ Automatic re-signing now does far less work while nothing needs signing.
   be reached (captive Wi-Fi, outage), it retries after 5, 15, 30 and then 60
   minutes, never longer than your interval.
 
+### Fixes
+
+- **Checks now run on time while the device sleeps.** The daemon's timer did not
+  count the time the device spent asleep, so a check could slip by however long
+  the device had slept, until you next turned the screen on. The timer now
+  follows the wall clock, and the wake alarm is set one second *after* the
+  check is due, so the check runs as soon as the device wakes instead of the
+  device going back to sleep first. On an iPhone 15 Pro (roothide, iOS 17.1.1)
+  overnight checks with the screen off ran within 1 second of their time.
+- Fixed the **Force Re-sign** switch in **Settings → Advanced** doing nothing.
+  The switch and the signing code used different setting names, so the code
+  always behaved as if it were on. If you had turned it off, ReProvision will
+  now leave your AltStore certificate alone, as intended.
+
 ### Other changes
 
 - Background re-signing that fails only because of the network no longer shows
@@ -44,19 +57,22 @@ Automatic re-signing now does far less work while nothing needs signing.
   **No Network** notification. Manual re-signing still shows errors as before.
 - Re-signing now waits up to 20 seconds for the network before giving up, which
   helps right after the device wakes and Wi-Fi is still reconnecting.
-- Fixed the **Force Re-sign** switch in **Settings → Advanced** doing nothing.
-  The switch and the signing code used different setting names, so the code
-  always behaved as if it were on. If you had turned it off, ReProvision will
-  now leave your AltStore certificate alone, as intended.
+- **Debug Log:** the background daemon now records its scheduling decisions
+  (when the next check is planned, whether the wake alarm was set, when a check
+  ran and how late, network changes) in the same log, only while the Debug Log
+  switch is on. When the log reaches 512 KB it is rolled over to
+  `ReProvision-2FA-Debug.log.old`, so the previous 512 KB are kept. Uninstalling
+  the package removes both files.
 
 ### Note
 
 Open ReProvision once after updating so it can tell the daemon when your apps
-expire; until then the daemon keeps using the regular interval. The new
-schedule has not been measured on a device yet, so the battery gain is
-expected rather than measured: it depends on how many apps you sign and how
-often you check. Please report if the device does not wake on time with the
-screen off.
+expire; until then the daemon keeps using the regular interval. The battery gain
+has not been measured: it depends on how many apps you sign and how often you
+check. The new schedule was tested on an iPhone 15 Pro (roothide, iOS 17.1.1);
+the case where a check is due while the device has no network has not been
+observed yet. Please report if the device does not wake on time with the
+screen off, and attach the debug log.
 
 ## v0.8.4-rootless.31 / v0.8.4-roothide.6
 
