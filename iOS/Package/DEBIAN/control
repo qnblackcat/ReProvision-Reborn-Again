@@ -1,6 +1,6 @@
 Package: com.yourepo.b4db1r3r3p0.reprovisionrebornagain
 Name: ReProvision Reborn… Again
-Version: 0.8.4-rootful.2
+Version: 0.8.5
 Description: Re-sign applications directly on your rootful jailbroken iOS 11-13 device
  This branch of the community-maintained build signs in through a remote
  anisette server, so Apple ID authentication works on iOS 11 through 13.
