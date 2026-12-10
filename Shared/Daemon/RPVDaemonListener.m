@@ -8,10 +8,12 @@
 
 #import "RPVDaemonListener.h"
 #import <mach/mach_error.h>
+#import <mach/mach_time.h>
 #import <notify.h>
 #import "Headers/IOKit/pwr_mgt/IOPMLibPrivate.h"
 #import "RPVApplicationProtocol.h"
 #import "../include/RPVNetworkPath.h"
+#import "../include/RPVDaemonDebugLog.h"
 
 #if TARGET_OS_TV
 #define APPLICATION_IDENTIFIER "jp.soh.reprovision.tvos"
@@ -88,7 +90,16 @@ typedef enum : NSUInteger {
 @property (nonatomic, readwrite) BOOL displayState;
 @property (nonatomic, readwrite) BOOL springboardDidLaunchSeen;
 
-@property (nonatomic, strong) NSTimer *signingTimer;
+// Wall-clock dispatch timer: unlike NSTimer it keeps counting while the device sleeps.
+@property (nonatomic, strong) dispatch_source_t signingTimer;
+// Baseline for the pending fire date, to report how long the device slept before it ran.
+@property (nonatomic, strong) NSDate *armedFireDate;
+@property (nonatomic, readwrite) uint64_t armedContinuousTime;
+@property (nonatomic, readwrite) uint64_t armedAbsoluteTime;
+@property (nonatomic, readwrite) NSUInteger screenOnCount;
+// What was last written to the debug log, so re-arming the same date isn't logged again.
+@property (nonatomic, copy) NSString *loggedSchedule;
+@property (nonatomic, copy) NSString *loggedWake;
 @property (nonatomic, strong) NSTimer *applicationLaunchRetryTimer;
 @property (nonatomic, readwrite) NSUInteger applicationLaunchRetryAttempt;
 
@@ -201,6 +212,13 @@ static const NSTimeInterval RPVNetworkSettleInterval = 10.0;
     self.networkReachable = YES;
     [self _startNetworkMonitor];
 
+    RPVDaemonDebugLog(@"daemon.start", @{
+        @"heartbeat_hours": @([self heartbeatTimerInterval] / 3600.0),
+        @"threshold_days": @([self _resignThresholdDays]),
+        @"earliest_expiry": RPVDaemonDebugDate([self getPreferenceKey:@"earliestExpiryDate"]),
+        @"stored_fire_date": RPVDaemonDebugDate([self getPreferenceKey:@"nextFireDate"])
+    });
+
     // Load from disk the next fire date, and adjust signing timer for that
     [self _startSigningTimer];
 }
@@ -257,6 +275,8 @@ static const NSTimeInterval RPVNetworkSettleInterval = 10.0;
 
     self.networkReachable = reachable;
     NSLog(@"*** [reprovisiond] :: Network is now %@", reachable ? @"reachable" : @"unreachable");
+    RPVDaemonDebugLog(@"daemon.network", @{@"reachable": reachable ? @YES : @NO,
+                                           @"signing_pending": self.signingPendingForNetwork ? @YES : @NO});
 
     [self.networkSettleTimer invalidate];
     self.networkSettleTimer = nil;
@@ -281,6 +301,7 @@ static const NSTimeInterval RPVNetworkSettleInterval = 10.0;
         return;
 
     NSLog(@"*** [reprovisiond] :: Network is back: running the deferred signing pass.");
+    RPVDaemonDebugLog(@"daemon.network.deferred_run", nil);
     [self _initiateNewSigningRoutine];
     [self _restartSigningTimerWithInterval:[self _regularSigningInterval]];
 }
@@ -334,20 +355,54 @@ static const NSTimeInterval RPVNetworkSettleInterval = 10.0;
     [self _replaceSigningTimerWithInterval:interval];
 }
 
+- (void)_cancelSigningTimer {
+    if (self.signingTimer)
+        dispatch_source_cancel(self.signingTimer);
+    self.signingTimer = nil;
+}
+
 - (void)_replaceSigningTimerWithInterval:(NSTimeInterval)interval {
     NSAssert([NSThread isMainThread], @"Signing timers must be managed on the daemon main thread");
 
     interval = MAX(interval, 1.0);
 
-    if (self.signingTimer)
-        [self.signingTimer invalidate];
+    [self _cancelSigningTimer];
 
-    self.signingTimer = [NSTimer timerWithTimeInterval:interval target:self selector:@selector(signingTimerDidFire:) userInfo:nil repeats:NO];
-    [[NSRunLoop mainRunLoop] addTimer:self.signingTimer forMode:NSRunLoopCommonModes];
+    NSDate *nextFireDate = [NSDate dateWithTimeIntervalSinceNow:interval];
 
-    // Keep the run-loop timer and hardware wake on the same persisted date.
-    NSDate *nextFireDate = self.signingTimer.fireDate;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, dispatch_walltime(NULL, (int64_t)(interval * NSEC_PER_SEC)), DISPATCH_TIME_FOREVER, NSEC_PER_SEC);
+    __weak RPVDaemonListener *weakSelf = self;
+    dispatch_source_set_event_handler(timer, ^{
+        [weakSelf signingTimerDidFire:@"timer"];
+    });
+    self.signingTimer = timer;
+    dispatch_resume(timer);
+
+    // Re-arming the same date (e.g. when the screen turns on) keeps the original baseline.
+    if (!self.armedFireDate || fabs([nextFireDate timeIntervalSinceDate:self.armedFireDate]) > 2.0) {
+        self.armedFireDate = nextFireDate;
+        self.armedContinuousTime = mach_continuous_time();
+        self.armedAbsoluteTime = mach_absolute_time();
+        self.screenOnCount = 0;
+    }
+
+    // Keep the timer and hardware wake on the same persisted date.
     [self setPreferenceKey:@"nextFireDate" withValue:nextFireDate];
+
+    NSString *schedule = [NSString stringWithFormat:@"%@|%@|%d|%.0f", RPVDaemonDebugDate(nextFireDate),
+                          RPVDaemonDebugDate([self getPreferenceKey:@"earliestExpiryDate"]),
+                          [self _resignThresholdDays], [self heartbeatTimerInterval]];
+    if (![schedule isEqualToString:self.loggedSchedule]) {
+        self.loggedSchedule = schedule;
+        RPVDaemonDebugLog(@"daemon.timer.scheduled", @{
+            @"interval_minutes": @(round(interval / 60.0)),
+            @"fire_at": RPVDaemonDebugDate(nextFireDate),
+            @"earliest_expiry": RPVDaemonDebugDate([self getPreferenceKey:@"earliestExpiryDate"]),
+            @"threshold_days": @([self _resignThresholdDays]),
+            @"heartbeat_hours": @([self heartbeatTimerInterval] / 3600.0)
+        });
+    }
     [self _scheduleWakeForSigningDate:nextFireDate];
 }
 
@@ -359,11 +414,15 @@ static const NSTimeInterval RPVNetworkSettleInterval = 10.0;
 #else
     [self _cancelAllWakeTimer];
 
-    if (![self shouldAutomaticallyResign] || ![self trueBgResign] || !signingDate)
+    if (![self shouldAutomaticallyResign] || ![self trueBgResign] || !signingDate) {
+        RPVDaemonDebugLog(@"daemon.wake.skipped", @{@"auto_resign": [self shouldAutomaticallyResign] ? @YES : @NO,
+                                                    @"true_background_resign": [self trueBgResign] ? @YES : @NO});
         return;
+    }
 
-    // Schedule the hardware wake shortly before the software timer.
-    NSDate *wakeTime = [signingDate dateByAddingTimeInterval:-10.0];
+    // Wake just after the timer is due, so it fires as soon as the device is up. Waking
+    // earlier risks the device going back to sleep before the timer expires.
+    NSDate *wakeTime = [signingDate dateByAddingTimeInterval:1.0];
     NSDate *minimumWakeTime = [NSDate dateWithTimeIntervalSinceNow:1.0];
     if ([wakeTime compare:minimumWakeTime] == NSOrderedAscending)
         wakeTime = minimumWakeTime;
@@ -373,6 +432,7 @@ static const NSTimeInterval RPVNetworkSettleInterval = 10.0;
         NSLog(@"*** [reprovisiond] :: Successfully scheduled background wake for %@", wakeTime);
     else
         NSLog(@"*** [reprovisiond] :: Failed to schedule background wake: %s", mach_error_string(ret));
+    IOReturn powerEventResult = ret;
 
     CFMutableDictionaryRef scheduleDict = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     CFDictionaryAddValue(scheduleDict, CFSTR(kIOPMPowerEventTimeKey), (__bridge CFDateRef)[wakeTime dateByAddingTimeInterval:5]);
@@ -389,6 +449,13 @@ static const NSTimeInterval RPVNetworkSettleInterval = 10.0;
         NSLog(@"*** [reprovisiond] :: Successfully requested system wake for %@", wakeTime);
     else
         NSLog(@"*** [reprovisiond] :: Failed to request system wake: %s", mach_error_string(ret));
+    NSString *wakeSummary = [NSString stringWithFormat:@"%@|%d|%d", RPVDaemonDebugDate(wakeTime), powerEventResult, ret];
+    if (![wakeSummary isEqualToString:self.loggedWake]) {
+        self.loggedWake = wakeSummary;
+        RPVDaemonDebugLog(@"daemon.wake.scheduled", @{@"wake_at": RPVDaemonDebugDate(wakeTime),
+                                                      @"power_event_result": @(powerEventResult),
+                                                      @"sys_wake_result": @(ret)});
+    }
     CFRelease(scheduleDict);
 #endif
 }
@@ -456,6 +523,30 @@ static const NSTimeInterval RPVNetworkSettleInterval = 10.0;
 
     // Do checks for Low Power Mode stuff.
     BOOL isInLPM = [[NSProcessInfo processInfo] isLowPowerModeEnabled];
+
+    // late_seconds shows whether the device actually woke for the timer.
+    NSDate *dueDate = [self getPreferenceKey:@"nextFireDate"];
+    NSString *action = @"sign";
+    if (isInLPM && ![self canSignInLowPowerMode])
+        action = @"skip_low_power";
+    else if (![self shouldAutomaticallyResign])
+        action = @"skip_disabled";
+    else if (!self.networkReachable)
+        action = @"wait_for_network";
+    // mach_continuous_time counts while asleep and mach_absolute_time doesn't, so the difference is sleep.
+    mach_timebase_info_data_t timebase;
+    mach_timebase_info(&timebase);
+    double secondsPerTick = (double)timebase.numer / timebase.denom / NSEC_PER_SEC;
+    double waited = (mach_continuous_time() - self.armedContinuousTime) * secondsPerTick;
+    double awake = (mach_absolute_time() - self.armedAbsoluteTime) * secondsPerTick;
+    RPVDaemonDebugLog(@"daemon.timer.fired", @{@"action": action,
+                                               @"waited_seconds": @(round(waited)),
+                                               @"slept_seconds": @(round(MAX(waited - awake, 0))),
+                                               @"screen_on_count": @(self.screenOnCount),
+                                               @"trigger": [sender isKindOfClass:[NSString class]] ? sender : @"unknown",
+                                               @"late_seconds": @(dueDate ? round(-[dueDate timeIntervalSinceNow]) : 0),
+                                               @"display_on": self.displayState ? @YES : @NO,
+                                               @"low_power": isInLPM ? @YES : @NO});
     if (isInLPM && ![self canSignInLowPowerMode]) {
         NSLog(@"*** [reprovisiond] :: Signing skipped: in Low Power Mode, and user set to not sign.");
         [self _restartSigningTimerWithInterval:[self _regularSigningInterval]];
@@ -464,8 +555,7 @@ static const NSTimeInterval RPVNetworkSettleInterval = 10.0;
 
     if (![self shouldAutomaticallyResign]) {
         NSLog(@"*** [reprovisiond] :: Signing skipped: user disabled automatic re-signing.");
-        [self.signingTimer invalidate];
-        self.signingTimer = nil;
+        [self _cancelSigningTimer];
         [self _cancelAllWakeTimer];
         return;
     }
@@ -529,6 +619,7 @@ static const NSTimeInterval RPVNetworkSettleInterval = 10.0;
 #if TARGET_OS_SIMULATOR
 #else
         NSLog(@"*** [reprovisiond] :: Error launching application: %@", SBSApplicationLaunchingErrorString(result));
+        RPVDaemonDebugLog(@"daemon.app_launch.failed", @{@"result": @(result)});
 #endif
     }
 
@@ -830,6 +921,8 @@ static const NSTimeInterval RPVNetworkSettleInterval = 10.0;
         return;
     }
 
+    if (state > 0 && !self.displayState)
+        self.screenOnCount++;
     self.displayState = state > 0;
 
     if (state > 0) {
@@ -843,7 +936,7 @@ static const NSTimeInterval RPVNetworkSettleInterval = 10.0;
             if (nextFireInterval <= 5) {  // seconds
                 NSLog(@"*** [reprovisiond] :: DEBUG :: Timer would have (or is about to) expire, so requesting signing checks");
                 NSLog(@"state: %i / nextFireDate: %@ / nextFireInterval: %f", state, nextFireDate, nextFireInterval);
-                [self signingTimerDidFire:nil];
+                [self signingTimerDidFire:@"screen_on"];
             } else {
                 // Restart the timer for this remaining interval
                 NSLog(@"*** [reprovisiond] :: DEBUG :: Restarting signing timer due to wake, with interval: %f minutes", (float)nextFireInterval / 60.0);
@@ -1018,6 +1111,9 @@ static const NSTimeInterval RPVNetworkSettleInterval = 10.0;
         return;
     }
 
+    RPVDaemonDebugLog(@"daemon.signing.completed", @{@"network_failure": networkFailure ? @YES : @NO,
+                                                     @"network_reachable": self.networkReachable ? @YES : @NO});
+
     if (!networkFailure) {
         self.networkRetryAttempt = 0;
         return;
@@ -1036,6 +1132,7 @@ static const NSTimeInterval RPVNetworkSettleInterval = 10.0;
     // The network looks up but requests still fail, so no event will arrive. Back off and retry.
     NSTimeInterval delay = [self _networkRetryDelayForAttempt:self.networkRetryAttempt];
     self.networkRetryAttempt++;
+    RPVDaemonDebugLog(@"daemon.network.retry", @{@"delay_minutes": @(delay / 60.0), @"attempt": @(self.networkRetryAttempt)});
     NSLog(@"*** [reprovisiond] :: Signing failed despite a network; retrying in %.0f minutes (attempt %lu).", delay / 60.0, (unsigned long)self.networkRetryAttempt);
     [self _restartSigningTimerWithInterval:delay];
 }
@@ -1068,8 +1165,7 @@ static const NSTimeInterval RPVNetworkSettleInterval = 10.0;
     BOOL newTrueBackgroundResign = [self trueBgResign];
 
     if (!newAutomaticResign) {
-        [self.signingTimer invalidate];
-        self.signingTimer = nil;
+        [self _cancelSigningTimer];
         self.signingPendingForNetwork = NO;
         [self _cancelAllWakeTimer];
         return;
