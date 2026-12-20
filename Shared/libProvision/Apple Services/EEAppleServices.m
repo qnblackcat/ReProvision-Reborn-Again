@@ -16,6 +16,58 @@
 NSString *const REClientID = @"XABBG36SBA";
 NSString *const REProtocolVersion = @"QH65B2";
 
+static NSString *RPVDeveloperServicesText(id value) {
+    if (![value isKindOfClass:NSString.class]) {
+        return nil;
+    }
+
+    NSString *text = [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return text.length > 0 ? text : nil;
+}
+
+static NSError *RPVDeveloperServicesError(NSDictionary *response, NSURL *URL, NSString *method) {
+    id resultCode = response[@"resultCode"];
+    NSString *codeText = [resultCode isKindOfClass:NSNumber.class]
+        ? [resultCode stringValue] : RPVDeveloperServicesText(resultCode);
+    NSString *message = nil;
+    NSString *action = URL.lastPathComponent;
+
+    NSScanner *scanner = [NSScanner scannerWithString:codeText ?: @""];
+    NSInteger code = 0;
+    BOOL hasNumericCode = [scanner scanInteger:&code] && scanner.isAtEnd;
+    if (codeText && (!hasNumericCode || code != 0)) {
+        message = RPVDeveloperServicesText(response[@"resultString"]) ?: RPVDeveloperServicesText(response[@"userString"]);
+    } else {
+        // The certificates API uses JSON API errors, which can have symbolic codes.
+        id errors = response[@"errors"];
+        id firstError = [errors isKindOfClass:NSArray.class] ? [errors firstObject] : nil;
+        if (![firstError isKindOfClass:NSDictionary.class]) {
+            return nil;
+        }
+
+        NSDictionary *details = firstError;
+        id JSONCode = details[@"code"];
+        codeText = [JSONCode isKindOfClass:NSNumber.class]
+            ? [JSONCode stringValue] : RPVDeveloperServicesText(JSONCode);
+        scanner = [NSScanner scannerWithString:codeText ?: @""];
+        hasNumericCode = [scanner scanInteger:&code] && scanner.isAtEnd;
+        message = RPVDeveloperServicesText(details[@"detail"]) ?: RPVDeveloperServicesText(details[@"title"]);
+        if (![method isEqualToString:@"POST"]) {
+            NSString *resource = [method isEqualToString:@"DELETE"]
+                ? URL.URLByDeletingLastPathComponent.lastPathComponent : action;
+            action = [NSString stringWithFormat:@"%@ %@", method.uppercaseString, resource];
+        }
+    }
+
+    NSString *operation = codeText
+        ? [NSString stringWithFormat:@"%@ (code %@)", action, codeText] : action;
+    NSString *description = [NSString stringWithFormat:@"%@: %@", operation,
+                             message ?: @"Apple did not provide an error message."];
+    return [NSError errorWithDomain:@"ReProvision.DeveloperServices"
+                               code:hasNumericCode ? code : -1
+                           userInfo:@{NSLocalizedDescriptionKey: description}];
+}
+
 static BOOL RPVDeveloperServicesRequestCanRetry(NSURL *URL, NSString *method) {
     if ([[method uppercaseString] isEqualToString:@"GET"]) {
         return YES;
@@ -256,8 +308,8 @@ andCompletionHandler:(void (^)(NSError *, NSDictionary *))completionHandler {
                     if ([resultCode isKindOfClass:NSNumber.class]) resultFields[@"result_code"] = resultCode;
                     if ([resultString isKindOfClass:NSString.class] && [resultString length] > 0) resultFields[@"result_string"] = resultString;
                     [RPVLoginImpl logDebugEvent:@"developer_services.result" fields:resultFields];
-                    // Hit the completion handler.
-                    completionHandler(nil, plist);
+                    NSError *serviceError = RPVDeveloperServicesError(plist, request.URL, method);
+                    completionHandler(serviceError, serviceError ? nil : plist);
                 }
             }
         }];
@@ -527,13 +579,9 @@ andCompletionHandler:(void (^)(NSError *, NSDictionary *))completionHandler {
             return;
         }
 
-        NSArray *teams = [plist objectForKey:@"teams"];
-        if (!teams) {
-            completionHandler(error, @"");
-            return;
-        }
+        NSArray *teams = [plist[@"teams"] isKindOfClass:NSArray.class] ? plist[@"teams"] : nil;
 
-        NSString *teamId;
+        NSString *teamId = nil;
 
         // If there are multiple teams this user is in, request which one they want to use.
         if (teams.count > 1) {
@@ -541,14 +589,11 @@ andCompletionHandler:(void (^)(NSError *, NSDictionary *))completionHandler {
         } else if (teams.count == 1) {
             NSDictionary *onlyTeam = teams[0];
             teamId = [onlyTeam objectForKey:@"teamId"];
-        } else {
-            completionHandler(error, @"");
-            return;
         }
 
-        self.teamid = teamId;
+        self.teamid = teamId ?: @"";
 
-        completionHandler(error, self.teamid);
+        completionHandler(nil, self.teamid);
     }];
 }
 

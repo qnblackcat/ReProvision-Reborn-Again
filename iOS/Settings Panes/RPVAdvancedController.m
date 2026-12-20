@@ -7,6 +7,7 @@
 //
 
 #import "RPVAdvancedController.h"
+#import "RPVAnisetteServerController.h"
 #import "AppDelegate.h"
 #import "RPVErrors.h"
 #import "RPVResources.h"
@@ -15,9 +16,12 @@
 
 #include <notify.h>
 
-@interface RPVAdvancedController () <UIGestureRecognizerDelegate>
+@interface RPVAdvancedController ()
 @property (nonatomic, readwrite) int daemonNotificationToken;
 @property (nonatomic, strong) PSSpecifier *backgroundSigningTestSpecifier;
+@property (nonatomic, strong) PSSpecifier *anisetteServerSpecifier;
+// Share Log and Clear Log, listed only while Debug Log is on.
+@property (nonatomic, strong) NSArray *logActionSpecifiers;
 @property (nonatomic, readwrite) BOOL backgroundSigningTestInProgress;
 @end
 
@@ -32,28 +36,12 @@
 
     [[self navigationItem] setTitle:@"Advanced"];
 
-    // Dismiss the keyboard (Custom anisette server) when tapping outside the field or dragging the list.
-    self.table.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
-    UITapGestureRecognizer *dismissTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(_dismissKeyboard)];
-    dismissTap.cancelsTouchesInView = NO;
-    dismissTap.delegate = self;
-    [self.table addGestureRecognizer:dismissTap];
-
     // Register token for daemon notifications.
     int status = notify_register_check("jp.soh.reprovision.ios/debugStartBackgroundSign", &_daemonNotificationToken);
     if (status != NOTIFY_STATUS_OK) {
         fprintf(stderr, "registration failed (%u)\n", status);
         return;
     }
-}
-
-- (void)_dismissKeyboard {
-    [self.view endEditing:YES];
-}
-
-// Leave taps on the text field itself alone, so it can still gain focus.
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
-    return ![touch.view isKindOfClass:[UITextField class]];
 }
 
 - (id)specifiers {
@@ -136,11 +124,13 @@
 
     PSSpecifier *share = [PSSpecifier preferenceSpecifierNamed:@"Share Log" target:self set:nil get:nil detail:nil cell:PSButtonCell edit:nil];
     share->action = @selector(shareSignInLog:);
-    [array addObject:share];
 
     PSSpecifier *clear = [PSSpecifier preferenceSpecifierNamed:@"Clear Log" target:self set:nil get:nil detail:nil cell:PSButtonCell edit:nil];
     clear->action = @selector(clearSignInLog:);
-    [array addObject:clear];
+
+    self.logActionSpecifiers = @[share, clear];
+    if ([RPVLoginImpl diagnosticsEnabled])
+        [array addObjectsFromArray:self.logActionSpecifiers];
 
     return array;
 }
@@ -150,7 +140,15 @@
 }
 
 - (void)setDebugLog:(id)value specifier:(PSSpecifier *)specifier {
+    BOOL wasEnabled = [RPVLoginImpl diagnosticsEnabled];
     [RPVLoginImpl setDiagnosticsEnabled:[value boolValue]];
+    if (wasEnabled == [value boolValue]) return;
+
+    if ([value boolValue]) {
+        [self insertContiguousSpecifiers:self.logActionSpecifiers afterSpecifier:specifier animated:YES];
+    } else {
+        [self removeContiguousSpecifiers:self.logActionSpecifiers animated:YES];
+    }
 }
 
 - (void)clearSignInLog:(id)sender {
@@ -188,37 +186,45 @@
     NSMutableArray *array = [NSMutableArray array];
 
     PSSpecifier *group = [PSSpecifier groupSpecifierWithName:@"Anisette Server"];
-    [group setProperty:@"Changing the server or resetting anisette discards the current device identity. Sign out and sign in again afterwards.\n\nThe custom server is used only when Custom is selected." forKey:@"footerText"];
+    [group setProperty:@"Changing the server or resetting anisette discards the current device identity. Sign out and sign in again afterwards." forKey:@"footerText"];
     [array addObject:group];
 
     PSSpecifier *server = [PSSpecifier preferenceSpecifierNamed:@"Server" target:self set:@selector(setPreferenceValue:specifier:) get:@selector(readPreferenceValue:) detail:NSClassFromString(@"PSListItemsController") cell:PSLinkListCell edit:nil];
+    self.anisetteServerSpecifier = server;
     [server setProperty:@YES forKey:@"enabled"];
     [server setProperty:[RPVRemoteAnisetteProvider defaultServerValue] forKey:@"default"];
     NSMutableArray *serverValues = [NSMutableArray array];
     NSMutableArray *serverTitles = [NSMutableArray array];
     for (NSDictionary *option in [RPVRemoteAnisetteProvider serverOptions]) {
         [serverValues addObject:option[@"value"]];
-        [serverTitles addObject:option[@"title"]];
+        [serverTitles addObject:option[@"name"]];
     }
     server.values = serverValues;
     server.titleDictionary = [NSDictionary dictionaryWithObjects:serverTitles forKeys:serverValues];
     server.shortTitleDictionary = server.titleDictionary;
     [server setProperty:RPVAnisetteServerPreferenceKey forKey:@"key"];
-    [server setProperty:@"Anisette data identifies ReProvision to Apple as a Mac. Try another server if sign-in keeps failing.\n\nIf you were using Device (AuthKit), it is shown only until you pick a server. A new sign-in with it fails with error 22410." forKey:@"staticTextMessage"];
     [array addObject:server];
-
-    PSSpecifier *custom = [PSSpecifier preferenceSpecifierNamed:@"Custom" target:self set:@selector(setPreferenceValue:specifier:) get:@selector(readPreferenceValue:) detail:nil cell:PSEditTextCell edit:nil];
-    [custom setProperty:RPVAnisetteCustomServerPreferenceKey forKey:@"key"];
-    [custom setProperty:@"ani.yourserver.com" forKey:@"placeholder"];
-    [custom setProperty:@YES forKey:@"isURL"];
-    [custom setProperty:@YES forKey:@"noAutoCorrect"];
-    [array addObject:custom];
 
     PSSpecifier *reset = [PSSpecifier preferenceSpecifierNamed:@"Reset Anisette" target:self set:nil get:nil detail:nil cell:PSButtonCell edit:nil];
     reset->action = @selector(resetAnisette:);
     [array addObject:reset];
 
     return array;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (self.anisetteServerSpecifier && [self specifierAtIndexPath:indexPath] == self.anisetteServerSpecifier) {
+        [tableView deselectRowAtIndexPath:indexPath animated:YES];
+        RPVAnisetteServerController *controller = [[RPVAnisetteServerController alloc] initWithStyle:UITableViewStyleGrouped];
+        PSSpecifier *specifier = self.anisetteServerSpecifier;
+        controller.selectionHandler = ^(RPVAnisetteServerController *picker, NSString *value) {
+            [self setPreferenceValue:value specifier:specifier];
+            [self reloadSpecifier:specifier];
+        };
+        [self.navigationController pushViewController:controller animated:YES];
+        return;
+    }
+    [super tableView:tableView didSelectRowAtIndexPath:indexPath];
 }
 
 - (NSArray *)_errorHandlingSpecifiers {
@@ -364,7 +370,7 @@
                 [strongSelf reloadSpecifier:strongSelf.backgroundSigningTestSpecifier animated:YES];
 
                 // AppDelegate posts the result when Settings is backgrounded.
-                BOOL noSigningRequired = error && error.code == RPVErrorNoSigningRequired;
+                BOOL noSigningRequired = RPVIsApplicationSigningError(error, RPVErrorNoSigningRequired);
                 NSString *title = (!error || noSigningRequired) ? @"Background Signing Works" : @"Background Signing Failed";
                 NSString *message = noSigningRequired
                     ? @"The daemon completed the background check. No applications need signing right now."

@@ -8,6 +8,9 @@
 #import "RPVResources.h"
 #import "AppDelegate.h"
 #import "SAMKeychain.h"
+#if !TARGET_OS_TV
+#import "RPVRemoteAnisetteProvider.h"
+#endif
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -188,6 +191,12 @@ static dispatch_once_t nanoRegistryOnceToken;
 
     // Remove password from Keychain
     [SAMKeychain deletePasswordForService:SERVICENAME account:username];
+
+#if !TARGET_OS_TV
+    // The next sign-in checks the anisette servers again. The tvOS target, which
+    // also compiles this file, has no server selection.
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:RPVAnisetteServerPreferenceKey];
+#endif
 
     [self _broadcastNotification:@"RPVDisplayAccountSignInController" withUserInfo:nil];
 }

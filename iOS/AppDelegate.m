@@ -541,7 +541,7 @@ performFetchWithCompletionHandler:(void (^)(UIBackgroundFetchResult result))comp
         dispatch_async(dispatch_get_main_queue(), ^{ [self applicationSigningCompleteWithError:error]; });
         return;
     }
-    if (error.code == RPVErrorAlreadyUndertakingPipeline)
+    if (RPVIsApplicationSigningError(error, RPVErrorAlreadyUndertakingPipeline))
         return;
     NSLog(@"Completed signing, with error: %@", error);
     [[NSNotificationCenter defaultCenter] postNotificationName:@"jp.soh.reprovision/signingComplete" object:nil];
@@ -549,17 +549,12 @@ performFetchWithCompletionHandler:(void (^)(UIBackgroundFetchResult result))comp
 
     // Display any errors if needed.
     if (error) {
-        switch (error.code) {
-            case RPVErrorNoSigningRequired:
-                [[RPVNotificationManager sharedInstance] sendNotificationWithTitle:@"Success" body:@"No applications require signing at this time" isDebugMessage:NO isUrgentMessage:NO andNotificationID:nil];
-                break;
-            default:
-                // The per-application notification already contains this error.
-                if (!self.applicationSigningReportedPerAppError &&
-                    !(self.daemonSigningInFlight && RPVErrorIsNetworkFailure(error))) {
-                    [[RPVNotificationManager sharedInstance] sendNotificationWithTitle:@"Error" body:error.localizedDescription isDebugMessage:NO isUrgentMessage:YES andNotificationID:nil];
-                }
-                break;
+        if (RPVIsApplicationSigningError(error, RPVErrorNoSigningRequired)) {
+            [[RPVNotificationManager sharedInstance] sendNotificationWithTitle:@"Success" body:@"No applications require signing at this time" isDebugMessage:NO isUrgentMessage:NO andNotificationID:nil];
+        } else if (!self.applicationSigningReportedPerAppError &&
+                   !(self.daemonSigningInFlight && RPVErrorIsNetworkFailure(error))) {
+            // Per-application errors are already reported by the signing observer.
+            [[RPVNotificationManager sharedInstance] sendNotificationWithTitle:@"Error" body:error.localizedDescription isDebugMessage:NO isUrgentMessage:YES andNotificationID:nil];
         }
     }
     self.applicationSigningReportedPerAppError = NO;
@@ -1121,7 +1116,7 @@ performFetchWithCompletionHandler:(void (^)(UIBackgroundFetchResult result))comp
 
     // Use a notification when Settings is no longer active.
     if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) {
-        BOOL noSigningRequired = error && error.code == RPVErrorNoSigningRequired;
+        BOOL noSigningRequired = RPVIsApplicationSigningError(error, RPVErrorNoSigningRequired);
         NSString *title = (!error || noSigningRequired) ? @"Background Signing Works" : @"Background Signing Failed";
         NSString *body = noSigningRequired
             ? @"The daemon completed the background check. No applications need signing right now."

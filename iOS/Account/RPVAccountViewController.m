@@ -7,6 +7,7 @@
 //
 
 #import "RPVAccountViewController.h"
+#import "../Settings Panes/RPVAnisetteServerController.h"
 #import "RPVAccount2FAViewController.h"
 #import "RPVAccountTeamIDViewController.h"
 #import "RPVAccountFinalController.h"
@@ -24,6 +25,9 @@
 @property (nonatomic, strong) UIButton *shareLogButton;
 @property (nonatomic, strong) UIButton *clearLogButton;
 @property (nonatomic, strong) UIStackView *logActionsRow;
+@property (nonatomic) BOOL checkingServers;
+@property (nonatomic) BOOL noServerAlertPending;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *serverResults;
 @end
 
 @implementation RPVAccountViewController
@@ -68,6 +72,8 @@
     UITapGestureRecognizer *dismissTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(_dismissKeyboard)];
     dismissTap.cancelsTouchesInView = NO;
     [self.view addGestureRecognizer:dismissTap];
+
+    [self _autoSelectAnisetteServerIfNeeded];
 }
 
 - (void)_dismissKeyboard {
@@ -122,12 +128,13 @@
     self.shareLogButton = share;
 
     UIButton *clear = [UIButton buttonWithType:UIButtonTypeSystem];
-    [clear setTitle:@"Clear" forState:UIControlStateNormal];
+    [clear setTitle:@"Clear log" forState:UIControlStateNormal];
     clear.titleLabel.font = [UIFont systemFontOfSize:15];
     [clear addTarget:self action:@selector(_didTapClearLogButton:) forControlEvents:UIControlEventTouchUpInside];
     self.clearLogButton = clear;
 
-    // The switch has its own row; Share/Clear sit below it and only show while it is on.
+    // The switch has its own row; Share and Clear sit below it, one per line, and
+    // only show while it is on.
     UIStackView *debugRow = [[UIStackView alloc] initWithArrangedSubviews:@[label, debugSwitch]];
     debugRow.axis = UILayoutConstraintAxisHorizontal;
     debugRow.alignment = UIStackViewAlignmentCenter;
@@ -135,9 +142,9 @@
     [rows addObject:debugRow];
 
     UIStackView *logActionsRow = [[UIStackView alloc] initWithArrangedSubviews:@[share, clear]];
-    logActionsRow.axis = UILayoutConstraintAxisHorizontal;
+    logActionsRow.axis = UILayoutConstraintAxisVertical;
     logActionsRow.alignment = UIStackViewAlignmentCenter;
-    logActionsRow.spacing = 28;
+    logActionsRow.spacing = 0;
     self.logActionsRow = logActionsRow;
     [rows addObject:logActionsRow];
 
@@ -224,66 +231,111 @@
 
 - (void)_updateAnisetteServerButtonTitle {
     if (!self.anisetteServerButton) return;
-    NSString *title = [NSString stringWithFormat:@"Anisette Server: %@  \u203A", [RPVRemoteAnisetteProvider currentServerTitle]];
+    NSString *name = self.checkingServers ? @"Checking\u2026" : [RPVRemoteAnisetteProvider currentServerTitle];
+    NSString *title = [NSString stringWithFormat:@"Anisette Server: %@  \u203A", name];
     [self.anisetteServerButton setTitle:title forState:UIControlStateNormal];
+}
+
+- (BOOL)_hasChosenAnisetteServer {
+    return [[NSUserDefaults standardUserDefaults] objectForKey:RPVAnisetteServerPreferenceKey] != nil;
+}
+
+// Before any server has been chosen, take the first one in the list that passes
+// the check. Sign-in waits for it, for 10 seconds at most.
+- (void)_autoSelectAnisetteServerIfNeeded {
+    if (![self _usesRemoteAnisette] || [self _hasChosenAnisetteServer]) return;
+
+    self.checkingServers = YES;
+    self.serverResults = [NSMutableDictionary dictionary];
+    [self _updateAnisetteServerButtonTitle];
+
+    NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    configuration.timeoutIntervalForRequest = 5.0;
+    configuration.timeoutIntervalForResource = 5.0;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration];
+    NSMutableDictionary *probeCache = [NSMutableDictionary dictionary];
+    __weak typeof(self) weakSelf = self;
+    for (NSDictionary<NSString *, NSString *> *option in [RPVRemoteAnisetteProvider serverOptions]) {
+        NSString *value = option[@"value"];
+        if ([value isEqualToString:RPVAnisetteCustomServerValue]) continue;
+        [RPVRemoteAnisetteProvider checkServer:value usingSession:session probeCache:probeCache completion:^(BOOL available) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                weakSelf.serverResults[value] = @(available);
+                [weakSelf _finishServerCheckTimedOut:NO];
+            });
+        }];
+    }
+    [session finishTasksAndInvalidate];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf _finishServerCheckTimedOut:YES];
+    });
+}
+
+- (void)_finishServerCheckTimedOut:(BOOL)timedOut {
+    if (!self.checkingServers) return;
+
+    NSString *working = nil;
+    for (NSDictionary<NSString *, NSString *> *option in [RPVRemoteAnisetteProvider serverOptions]) {
+        NSString *value = option[@"value"];
+        if ([value isEqualToString:RPVAnisetteCustomServerValue]) continue;
+        NSNumber *result = self.serverResults[value];
+        // List order wins, so wait for the servers above before moving down.
+        if (!result && !timedOut) return;
+        if (result.boolValue) {
+            working = value;
+            break;
+        }
+    }
+
+    BOOL chosen = [self _hasChosenAnisetteServer];
+    if (working && !chosen) {
+        [RPVRemoteAnisetteProvider selectServerValue:working customHost:nil];
+    }
+    [self _endServerCheck];
+    if (!working && !chosen) {
+        self.noServerAlertPending = YES;
+        [self _presentNoServerAlertIfNeeded];
+    }
+}
+
+- (void)_endServerCheck {
+    self.checkingServers = NO;
+    [self _updateAnisetteServerButtonTitle];
+    [self textFieldDidChange:nil];
+}
+
+- (void)_presentNoServerAlertIfNeeded {
+    // Off screen (e.g. the server list is open): try again on the next appearance.
+    if (!self.noServerAlertPending || !self.view.window || self.presentedViewController) return;
+    self.noServerAlertPending = NO;
+    if ([self _hasChosenAnisetteServer]) return;
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"No Anisette Server Available"
+                                                                   message:@"No server in the list passed the check. Make sure you are connected to the internet, or choose a server yourself. The check can be wrong, so you can still try to sign in."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Choose Server" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self _didTapAnisetteServerButton:self.anisetteServerButton];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self _presentNoServerAlertIfNeeded];
 }
 
 - (void)_didTapAnisetteServerButton:(UIButton *)sender {
     [self.view endEditing:YES];
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Anisette Server"
-                                                                   message:@"Try another server if sign-in keeps failing\nYou can also change this in Settings > Advanced > Server"
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
-
-    for (NSDictionary *option in [RPVRemoteAnisetteProvider serverOptions]) {
-        NSString *value = option[@"value"];
-        NSString *title = option[@"title"];
-        UIAlertAction *action = [UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            if ([value isEqualToString:RPVAnisetteCustomServerValue]) {
-                [self _promptForCustomAnisetteServer];
-            } else {
-                [RPVRemoteAnisetteProvider selectServerValue:value customHost:nil];
-                [self _updateAnisetteServerButtonTitle];
-            }
-        }];
-        [sheet addAction:action];
-    }
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Reset Anisette" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-        [RPVRemoteAnisetteProvider resetStoredStateForCurrentServer];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-
-    // iPad presents action sheets as popovers.
-    sheet.popoverPresentationController.sourceView = sender;
-    sheet.popoverPresentationController.sourceRect = sender.bounds;
-    [self presentViewController:sheet animated:YES completion:nil];
-}
-
-- (void)_promptForCustomAnisetteServer {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Custom Anisette Server"
-                                                                   message:@"Enter the server address"
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-        textField.placeholder = @"ani.yourserver.com";
-        textField.keyboardType = UIKeyboardTypeURL;
-        textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        textField.autocorrectionType = UITextAutocorrectionTypeNo;
-        textField.text = [[NSUserDefaults standardUserDefaults] stringForKey:RPVAnisetteCustomServerPreferenceKey];
-    }];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Use Server" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        NSString *host = alert.textFields.firstObject.text;
-        if ([RPVRemoteAnisetteProvider selectServerValue:RPVAnisetteCustomServerValue customHost:host]) {
-            [self _updateAnisetteServerButtonTitle];
-        } else {
-            UIAlertController *invalid = [UIAlertController alertControllerWithTitle:@"Invalid Address"
-                                                                             message:@"Enter a server address such as ani.yourserver.com"
-                                                                      preferredStyle:UIAlertControllerStyleAlert];
-            [invalid addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-            [self presentViewController:invalid animated:YES completion:nil];
-        }
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
+    RPVAnisetteServerController *controller = [[RPVAnisetteServerController alloc] initWithStyle:UITableViewStyleGrouped];
+    controller.showsResetAction = YES;
+    controller.selectionHandler = ^(RPVAnisetteServerController *picker, NSString *value) {
+        [RPVRemoteAnisetteProvider selectServerValue:value
+                                          customHost:[[NSUserDefaults standardUserDefaults] stringForKey:RPVAnisetteCustomServerPreferenceKey]];
+        [picker.navigationController popViewControllerAnimated:YES];
+    };
+    [self.navigationController pushViewController:controller animated:YES];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -292,7 +344,12 @@
     [self.navigationController.navigationBar setBackgroundImage:[UIImage new] forBarMetrics:UIBarMetricsDefault];
     [self.navigationController.navigationBar setShadowImage:[UIImage new]];
 
-    [self _updateAnisetteServerButtonTitle];
+    // A server picked by hand ends the automatic check.
+    if (self.checkingServers && [self _hasChosenAnisetteServer]) {
+        [self _endServerCheck];
+    } else {
+        [self _updateAnisetteServerButtonTitle];
+    }
 }
 
 - (void)didReceiveMemoryWarning {
@@ -333,6 +390,8 @@
     // Check with Apple whether this email/password combo is correct.
     //  -- from output status, handle. i.e., segue to 2FA, show incorrect, or success handler.
     
+    if (self.checkingServers) return;
+
     // Set right bar item to a spinning wheel
     UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleGray];
     spinner.hidesWhenStopped = YES;
@@ -389,7 +448,7 @@
 ////////////////////////////////////////////////////////
 
 - (void)textFieldDidChange:(id)sender {
-    if (self.passwordTextField.text.length > 0) {
+    if (self.passwordTextField.text.length > 0 && !self.checkingServers) {
         self.confirmButtonItem.enabled = YES;
     } else {
         self.confirmButtonItem.enabled = NO;

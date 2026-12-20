@@ -7,6 +7,7 @@
 //
 
 #import "RPVLoginImpl.h"
+#import "RPVRemoteAnisetteProvider.h"
 
 #import <corecrypto/ccsrp.h>
 #import <corecrypto/ccdrbg.h>
@@ -649,6 +650,7 @@ static NSString *RPVNormalizedVerificationCode(NSString *code) {
         self.userAgentOverride = userAgent;
     }
     RPV2FADiagnosticLog(@"client_info.remote", @{
+        @"server": [NSURL URLWithString:[RPVRemoteAnisetteProvider currentServerURL]].host ?: @"",
         @"client": RPVDiagnosticClientKind(_clientInfoOverride),
         @"server_user_agent": @(userAgent.length > 0)
     });
