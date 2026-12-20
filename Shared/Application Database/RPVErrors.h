@@ -9,6 +9,8 @@
 #ifndef RPVErrors_h
 #define RPVErrors_h
 
+#import <Foundation/Foundation.h>
+
 /* RPVApplicationSigning errors */
 
 // The previous set of applications are still being worked upon
@@ -22,6 +24,10 @@
 
 // Failed to install the signed IPA
 #define RPVErrorFailedToInstallSignedIPA 103
+
+static inline BOOL RPVIsApplicationSigningError(NSError *error, NSInteger code) {
+    return [error.domain isEqualToString:NSCocoaErrorDomain] && error.code == code;
+}
 
 /* libProvision errors */
 

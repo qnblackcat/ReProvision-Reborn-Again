@@ -9,8 +9,12 @@ NSString *const RPVAnisetteServerPreferenceKey = @"anisetteServer";
 NSString *const RPVAnisetteCustomServerPreferenceKey = @"anisetteCustomServer";
 NSString *const RPVAnisetteCustomServerValue = @"custom";
 NSString *const RPVAnisetteAuthKitValue = @"authkit";
-// Mac anisette server, iloader's default since 2.4.0.
-NSString *const RPVAnisetteDefaultServer = @"mac-ani.jkcoxson.com";
+// Mac anisette server. The previous default, mac-ani.jkcoxson.com, serves an
+// identity Apple answers with 503.
+NSString *const RPVAnisetteDefaultServer = @"ani3.stikstore.app";
+
+// Must match RPVGrandSlamUserAgent in RPVLoginImpl.m.
+static NSString *const RPVGrandSlamUserAgent = @"AuthKit/1 (Macintosh; OS X 26.5.2) (com.apple.dt.Xcode/26.0)";
 
 static NSString *const RPVAnisetteErrorDomain = @"jp.soh.reprovision.anisette";
 static NSString *const RPVAnisetteUUIDKey = @"RPVAnisetteLocalUserUUID";
@@ -46,6 +50,12 @@ static NSString *RPVAnisetteNormalizedServerURL(id value) {
         components.path = [components.path substringToIndex:components.path.length - 1];
     }
     return components.string;
+}
+
+static NSString *RPVAnisetteClientInfo(NSDictionary *response) {
+    if (![response isKindOfClass:NSDictionary.class]) return nil;
+    id clientInfo = response[@"client_info"] ?: response[@"clientInfo"];
+    return [clientInfo isKindOfClass:NSString.class] && [clientInfo length] > 0 ? clientInfo : nil;
 }
 
 // Identifies a server in storage keys, e.g. "mac-ani.jkcoxson.com".
@@ -655,10 +665,14 @@ didCompleteWithError:(NSError *)error {
 + (NSArray<NSDictionary<NSString *, NSString *> *> *)serverOptions {
     // "name" is the short label; "title" adds the address for the pickers.
     NSArray *servers = @[
-        @[RPVAnisetteDefaultServer, @"Jkcoxson (Mac)"],
+        @[@"mac-ani.jkcoxson.com", @"Jkcoxson (Mac)"],
         @[@"new.ani.sidestore.io", @"SideStore (Mac)"],
-        @[@"ani3.stikstore.app", @"StikStore (Mac)"],
+        @[RPVAnisetteDefaultServer, @"StikStore (Mac)"],
         @[@"ani.iloader.app", @"iloader"],
+        @[@"ani.sidestore.io", @"SideStore (.io)"],
+        @[@"ani.sidestore.app", @"SideStore (.app)"],
+        @[@"ani.sidestore.zip", @"SideStore (.zip)"],
+        @[@"ani.846969.xyz", @"SideStore (.xyz)"],
     ];
     NSMutableArray *options = [NSMutableArray array];
     for (NSArray *server in servers) {
@@ -673,6 +687,132 @@ didCompleteWithError:(NSError *)error {
     // This branch targets iOS 11-13, where the device's own AuthKit anisette is
     // no longer accepted by Apple, so a server is always used.
     return YES;
+}
+
+// Sends a GrandSlam "init" for a made-up account with the server's identity and
+// no Apple ID. Apple answers 503 at its front door to identities it blocks. It
+// also drops connections or answers 503 now and then, so those are retried, and
+// only a 5xx on the last attempt counts as blocked.
++ (void)_probeAppleWithClientInfo:(NSString *)clientInfo
+                        userAgent:(NSString *)userAgent
+                    configuration:(NSURLSessionConfiguration *)configuration
+                         attempts:(NSUInteger)attempts
+                       completion:(void (^)(BOOL accepted))completion {
+    uint8_t bytes[256];
+    arc4random_buf(bytes, sizeof(bytes));
+    NSDictionary *body = @{
+        @"Header": @{@"Version": @"1.0.1"},
+        @"Request": @{
+            @"o": @"init",
+            @"u": @"probe@example.invalid",
+            @"ps": @[@"s2k", @"s2k_fo"],
+            @"A2k": [NSData dataWithBytes:bytes length:sizeof(bytes)],
+            @"cpd": @{
+                @"bootstrap": @YES, @"icscrec": @YES, @"loc": @"en_US",
+                @"pbe": @NO, @"prkgen": @YES, @"svct": @"iCloud",
+                @"X-MMe-Client-Info": clientInfo
+            }
+        }
+    };
+
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:@"https://gsa.apple.com/grandslam/GsService2"]];
+    request.HTTPMethod = @"POST";
+    request.HTTPBody = [NSPropertyListSerialization dataWithPropertyList:body
+                                                                  format:NSPropertyListXMLFormat_v1_0
+                                                                 options:0
+                                                                   error:nil];
+    [request setValue:clientInfo forHTTPHeaderField:@"X-MMe-Client-Info"];
+    [request setValue:userAgent forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"text/x-xml-plist" forHTTPHeaderField:@"Content-Type"];
+    [request setValue:@"*/*" forHTTPHeaderField:@"Accept"];
+
+    // Own session: the caller may invalidate its session at any moment, and
+    // creating a task on an invalidated session throws.
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration];
+    [[session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class]
+            ? ((NSHTTPURLResponse *)response).statusCode : 0;
+        BOOL serverError = !error && status >= 500;
+        if ((error || serverError) && attempts > 1) {
+            [self _probeAppleWithClientInfo:clientInfo
+                                  userAgent:userAgent
+                              configuration:configuration
+                                   attempts:attempts - 1
+                                 completion:completion];
+            return;
+        }
+        // A dropped connection says nothing about the identity.
+        completion(!serverError);
+    }] resume];
+    [session finishTasksAndInvalidate];
+}
+
++ (void)checkServer:(NSString *)server
+       usingSession:(NSURLSession *)session
+         probeCache:(NSMutableDictionary *)probeCache
+         completion:(void (^)(BOOL))completion {
+    NSString *serverURL = RPVAnisetteNormalizedServerURL(server);
+    NSURL *URL = serverURL ? [NSURL URLWithString:[serverURL stringByAppendingString:@"/v3/client_info"]] : nil;
+    if (URL.host.length == 0) {
+        completion(NO);
+        return;
+    }
+
+    NSURLSessionConfiguration *configuration = session.configuration;
+    [[session dataTaskWithURL:URL completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSHTTPURLResponse *HTTPResponse = [response isKindOfClass:NSHTTPURLResponse.class]
+            ? (NSHTTPURLResponse *)response : nil;
+        if (error || data.length == 0 || HTTPResponse.statusCode != 200) {
+            completion(NO);
+            return;
+        }
+
+        NSDictionary *JSON = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSString *clientInfo = RPVAnisetteClientInfo(JSON);
+        if (!clientInfo) {
+            completion(NO);
+            return;
+        }
+        // Sign-in falls back to the same User-Agent when the server has none.
+        id userAgent = JSON[@"user_agent"] ?: JSON[@"userAgent"];
+        if (![userAgent isKindOfClass:NSString.class] || [userAgent length] == 0) {
+            userAgent = RPVGrandSlamUserAgent;
+        }
+
+        // Ask Apple once per identity. The cache holds the answer, or the
+        // completions waiting for it.
+        NSArray *identity = @[clientInfo, userAgent];
+        NSNumber *known = nil;
+        @synchronized (probeCache) {
+            id entry = probeCache[identity];
+            if ([entry isKindOfClass:NSNumber.class]) {
+                known = entry;
+            } else if (entry) {
+                [entry addObject:[completion copy]];
+                return;
+            } else {
+                probeCache[identity] = [NSMutableArray arrayWithObject:[completion copy]];
+            }
+        }
+        if (known) {
+            completion(known.boolValue);
+            return;
+        }
+
+        [self _probeAppleWithClientInfo:clientInfo
+                              userAgent:userAgent
+                          configuration:configuration
+                               attempts:3
+                             completion:^(BOOL accepted) {
+            NSArray *waiting = nil;
+            @synchronized (probeCache) {
+                waiting = probeCache[identity];
+                probeCache[identity] = @(accepted);
+            }
+            for (void (^block)(BOOL) in waiting) block(accepted);
+        }];
+    }] resume];
 }
 
 + (NSString *)defaultServerValue {
@@ -691,7 +831,7 @@ didCompleteWithError:(NSError *)error {
     for (NSDictionary *option in [self serverOptions]) {
         if ([option[@"value"] isEqualToString:selection]) return option[@"name"];
     }
-    return @"Jkcoxson (Mac)";
+    return @"StikStore (Mac)";
 }
 
 + (BOOL)selectServerValue:(NSString *)value customHost:(NSString *)customHost {
@@ -785,8 +925,8 @@ didCompleteWithError:(NSError *)error {
         }
 
         NSDictionary *JSON = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
-        NSString *clientInfo = JSON[@"client_info"] ?: JSON[@"clientInfo"];
-        if (![clientInfo isKindOfClass:[NSString class]] || clientInfo.length == 0) {
+        NSString *clientInfo = RPVAnisetteClientInfo(JSON);
+        if (!clientInfo) {
             completion(error ?: RPVAnisetteError(2, @"The anisette provider returned invalid client information"));
             return;
         }

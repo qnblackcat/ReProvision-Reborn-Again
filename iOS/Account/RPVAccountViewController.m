@@ -7,6 +7,7 @@
 //
 
 #import "RPVAccountViewController.h"
+#import "../Settings Panes/RPVAnisetteServerController.h"
 #import "RPVAccount2FAViewController.h"
 #import "RPVAccountTeamIDViewController.h"
 #import "RPVAccountFinalController.h"
@@ -230,36 +231,20 @@
 
 - (void)_didTapAnisetteServerButton:(UIButton *)sender {
     [self.view endEditing:YES];
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Anisette Server"
-                                                                   message:@"Try another server if sign-in keeps failing\nYou can also change this in Settings > Advanced > Server"
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
-
-    for (NSDictionary *option in [RPVRemoteAnisetteProvider serverOptions]) {
-        NSString *value = option[@"value"];
-        NSString *title = option[@"title"];
-        UIAlertAction *action = [UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            if ([value isEqualToString:RPVAnisetteCustomServerValue]) {
-                [self _promptForCustomAnisetteServer];
-            } else {
-                [RPVRemoteAnisetteProvider selectServerValue:value customHost:nil];
-                [self _updateAnisetteServerButtonTitle];
-            }
-        }];
-        [sheet addAction:action];
-    }
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Reset Anisette" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-        [RPVRemoteAnisetteProvider resetStoredStateForCurrentServer];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-
-    // iPad presents action sheets as popovers.
-    sheet.popoverPresentationController.sourceView = sender;
-    sheet.popoverPresentationController.sourceRect = sender.bounds;
-    [self presentViewController:sheet animated:YES completion:nil];
+    RPVAnisetteServerController *controller = [[RPVAnisetteServerController alloc] initWithStyle:UITableViewStyleGrouped];
+    controller.showsResetAction = YES;
+    controller.selectionHandler = ^(RPVAnisetteServerController *picker, NSString *value) {
+        if ([value isEqualToString:RPVAnisetteCustomServerValue]) {
+            [self _promptForCustomAnisetteServerFrom:picker];
+        } else {
+            [RPVRemoteAnisetteProvider selectServerValue:value customHost:nil];
+            [picker.navigationController popViewControllerAnimated:YES];
+        }
+    };
+    [self.navigationController pushViewController:controller animated:YES];
 }
 
-- (void)_promptForCustomAnisetteServer {
+- (void)_promptForCustomAnisetteServerFrom:(UIViewController *)picker {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Custom Anisette Server"
                                                                    message:@"Enter the server address"
                                                             preferredStyle:UIAlertControllerStyleAlert];
@@ -274,16 +259,16 @@
     [alert addAction:[UIAlertAction actionWithTitle:@"Use Server" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         NSString *host = alert.textFields.firstObject.text;
         if ([RPVRemoteAnisetteProvider selectServerValue:RPVAnisetteCustomServerValue customHost:host]) {
-            [self _updateAnisetteServerButtonTitle];
+            [picker.navigationController popViewControllerAnimated:YES];
         } else {
             UIAlertController *invalid = [UIAlertController alertControllerWithTitle:@"Invalid Address"
                                                                              message:@"Enter a server address such as ani.yourserver.com"
                                                                       preferredStyle:UIAlertControllerStyleAlert];
             [invalid addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-            [self presentViewController:invalid animated:YES completion:nil];
+            [picker presentViewController:invalid animated:YES completion:nil];
         }
     }]];
-    [self presentViewController:alert animated:YES completion:nil];
+    [picker presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)viewWillAppear:(BOOL)animated {

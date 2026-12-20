@@ -32,6 +32,7 @@
 		C9313C052005277E000AD4C3 /* Preferences.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = C9313C042005277E000AD4C3 /* Preferences.tbd */; };
 		C9313C1B2005292F000AD4C3 /* RPVSettingsController.m in Sources */ = {isa = PBXBuildFile; fileRef = C9313C182005292F000AD4C3 /* RPVSettingsController.m */; };
 		C9313C1C2005292F000AD4C3 /* RPVAdvancedController.m in Sources */ = {isa = PBXBuildFile; fileRef = C9313C192005292F000AD4C3 /* RPVAdvancedController.m */; };
+		D00D00010000000000000003 /* RPVAnisetteServerController.m in Sources */ = {isa = PBXBuildFile; fileRef = D00D00010000000000000002 /* RPVAnisetteServerController.m */; };
 		C9313C1F20052B13000AD4C3 /* RPVResources.m in Sources */ = {isa = PBXBuildFile; fileRef = C9313C1E20052B13000AD4C3 /* RPVResources.m */; };
 		C938D396200842F7003802FF /* MobileCoreServices.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C938D395200842F7003802FF /* MobileCoreServices.framework */; };
 		C93F3B6C20F21C9000B573E6 /* HookUtil.c in Sources */ = {isa = PBXBuildFile; fileRef = C93F3B6920F21C9000B573E6 /* HookUtil.c */; };
@@ -368,9 +369,11 @@
 		C92D3752205096DB00F9F152 /* RPVAccountTeamIDViewController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = RPVAccountTeamIDViewController.m; sourceTree = "<group>"; };
 		C9313C042005277E000AD4C3 /* Preferences.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = Preferences.tbd; path = iOS/Preferences.tbd; sourceTree = "<group>"; };
 		C9313C162005292F000AD4C3 /* RPVAdvancedController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = RPVAdvancedController.h; sourceTree = "<group>"; };
+		D00D00010000000000000001 /* RPVAnisetteServerController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = RPVAnisetteServerController.h; sourceTree = "<group>"; };
 		C9313C172005292F000AD4C3 /* RPVSettingsController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = RPVSettingsController.h; sourceTree = "<group>"; };
 		C9313C182005292F000AD4C3 /* RPVSettingsController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = RPVSettingsController.m; sourceTree = "<group>"; };
 		C9313C192005292F000AD4C3 /* RPVAdvancedController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = RPVAdvancedController.m; sourceTree = "<group>"; };
+		D00D00010000000000000002 /* RPVAnisetteServerController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = RPVAnisetteServerController.m; sourceTree = "<group>"; };
 		C9313C1D20052B13000AD4C3 /* RPVResources.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = RPVResources.h; path = iOS/RPVResources.h; sourceTree = SOURCE_ROOT; };
 		C9313C1E20052B13000AD4C3 /* RPVResources.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = RPVResources.m; path = iOS/RPVResources.m; sourceTree = SOURCE_ROOT; };
 		C9313C2320052C29000AD4C3 /* PreferencesAppController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = PreferencesAppController.h; sourceTree = "<group>"; };
@@ -841,7 +844,9 @@
 				C9C6EA6A2004261300211FDD /* RPVSettingsNavigationViewController.h */,
 				C9C6EA6B2004261300211FDD /* RPVSettingsNavigationViewController.m */,
 				C9313C162005292F000AD4C3 /* RPVAdvancedController.h */,
+				D00D00010000000000000001 /* RPVAnisetteServerController.h */,
 				C9313C192005292F000AD4C3 /* RPVAdvancedController.m */,
+				D00D00010000000000000002 /* RPVAnisetteServerController.m */,
 				C9313C172005292F000AD4C3 /* RPVSettingsController.h */,
 				C9313C182005292F000AD4C3 /* RPVSettingsController.m */,
 			);
@@ -2234,6 +2239,7 @@
 				C9C6EB192004280A00211FDD /* xplist.c in Sources */,
 				C9C6EB2C2004280A00211FDD /* minishared.c in Sources */,
 				C9313C1C2005292F000AD4C3 /* RPVAdvancedController.m in Sources */,
+				D00D00010000000000000003 /* RPVAnisetteServerController.m in Sources */,
 				C96FBFE220EB9DF0007E2EC3 /* RPVInstalledViewController.m in Sources */,
 				C9E7C2AF20ECFC3C00FDF3B0 /* RPVTroubleshootingController.m in Sources */,
 				C9313C1F20052B13000AD4C3 /* RPVResources.m in Sources */,

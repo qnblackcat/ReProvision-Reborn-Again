@@ -7,6 +7,7 @@
 //
 
 #import "RPVAdvancedController.h"
+#import "RPVAnisetteServerController.h"
 #import "AppDelegate.h"
 #import "RPVErrors.h"
 #import "RPVResources.h"
@@ -18,6 +19,7 @@
 @interface RPVAdvancedController () <UIGestureRecognizerDelegate>
 @property (nonatomic, readwrite) int daemonNotificationToken;
 @property (nonatomic, strong) PSSpecifier *backgroundSigningTestSpecifier;
+@property (nonatomic, strong) PSSpecifier *anisetteServerSpecifier;
 @property (nonatomic, readwrite) BOOL backgroundSigningTestInProgress;
 @end
 
@@ -192,19 +194,19 @@
     [array addObject:group];
 
     PSSpecifier *server = [PSSpecifier preferenceSpecifierNamed:@"Server" target:self set:@selector(setPreferenceValue:specifier:) get:@selector(readPreferenceValue:) detail:NSClassFromString(@"PSListItemsController") cell:PSLinkListCell edit:nil];
+    self.anisetteServerSpecifier = server;
     [server setProperty:@YES forKey:@"enabled"];
     [server setProperty:[RPVRemoteAnisetteProvider defaultServerValue] forKey:@"default"];
     NSMutableArray *serverValues = [NSMutableArray array];
     NSMutableArray *serverTitles = [NSMutableArray array];
     for (NSDictionary *option in [RPVRemoteAnisetteProvider serverOptions]) {
         [serverValues addObject:option[@"value"]];
-        [serverTitles addObject:option[@"title"]];
+        [serverTitles addObject:option[@"name"]];
     }
     server.values = serverValues;
     server.titleDictionary = [NSDictionary dictionaryWithObjects:serverTitles forKeys:serverValues];
     server.shortTitleDictionary = server.titleDictionary;
     [server setProperty:RPVAnisetteServerPreferenceKey forKey:@"key"];
-    [server setProperty:@"Anisette data identifies ReProvision to Apple as a Mac. Try another server if sign-in keeps failing." forKey:@"staticTextMessage"];
     [array addObject:server];
 
     PSSpecifier *custom = [PSSpecifier preferenceSpecifierNamed:@"Custom" target:self set:@selector(setPreferenceValue:specifier:) get:@selector(readPreferenceValue:) detail:nil cell:PSEditTextCell edit:nil];
@@ -219,6 +221,21 @@
     [array addObject:reset];
 
     return array;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (self.anisetteServerSpecifier && [self specifierAtIndexPath:indexPath] == self.anisetteServerSpecifier) {
+        [tableView deselectRowAtIndexPath:indexPath animated:YES];
+        RPVAnisetteServerController *controller = [[RPVAnisetteServerController alloc] initWithStyle:UITableViewStyleGrouped];
+        PSSpecifier *specifier = self.anisetteServerSpecifier;
+        controller.selectionHandler = ^(RPVAnisetteServerController *picker, NSString *value) {
+            [self setPreferenceValue:value specifier:specifier];
+            [self reloadSpecifier:specifier];
+        };
+        [self.navigationController pushViewController:controller animated:YES];
+        return;
+    }
+    [super tableView:tableView didSelectRowAtIndexPath:indexPath];
 }
 
 - (NSArray *)_errorHandlingSpecifiers {
@@ -364,7 +381,7 @@
                 [strongSelf reloadSpecifier:strongSelf.backgroundSigningTestSpecifier animated:YES];
 
                 // AppDelegate posts the result when Settings is backgrounded.
-                BOOL noSigningRequired = error && error.code == RPVErrorNoSigningRequired;
+                BOOL noSigningRequired = RPVIsApplicationSigningError(error, RPVErrorNoSigningRequired);
                 NSString *title = (!error || noSigningRequired) ? @"Background Signing Works" : @"Background Signing Failed";
                 NSString *message = noSigningRequired
                     ? @"The daemon completed the background check. No applications need signing right now."

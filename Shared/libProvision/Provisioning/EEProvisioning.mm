@@ -113,15 +113,6 @@ static BOOL RPVPrivateKeyMatchesCertificate(NSString *privateKey, NSDictionary *
                 return;
             }
 
-            // TODO: Check plist for errors.
-
-            int resultCode = [[plist objectForKey:@"resultCode"] intValue];
-            if (resultCode != 0) {
-                NSError *error = [EEProvisioning _errorFromString:[plist objectForKey:@"resultString"]];
-                completionHandler(error);
-                return;
-            }
-
             completionHandler(nil);
         }];
     }];
@@ -242,18 +233,14 @@ static BOOL RPVPrivateKeyMatchesCertificate(NSString *privateKey, NSDictionary *
 
             [[EEAppleServices sharedInstance] updateCurrentTeamIDWithTeamIDCheck:teamIDCallback andCallback:^(NSError *error, NSString *teamid) {
                 if (error) {
-                    NSError *error2 = [EEProvisioning _errorFromString:[@"updateCurrentTeamIDWithCompletionHandler: " stringByAppendingString:error.localizedDescription]];
-                    completionHandler(error2);
+                    completionHandler(error);
                     return;
                 }
 
-                // TODO: Check plist for errors.
-
                 NSLog(@"Team ID: %@", teamid);
 
-                if ([teamid isEqualToString:@""]) {
-                    // We shouldn't ever reach this, but the logic is present just in case.
-                    NSError *error = [EEProvisioning _errorFromString:@"updateCurrentTeamIDWithCompletionHandler: No Team ID present! This is *really* bad."];
+                if (teamid.length == 0) {
+                    NSError *error = [EEProvisioning _errorFromString:@"No Team ID found for this Apple Developer account."];
                     completionHandler(error);
                 } else {
                     completionHandler(nil);
@@ -307,8 +294,7 @@ static BOOL RPVPrivateKeyMatchesCertificate(NSString *privateKey, NSDictionary *
 - (void)_handleDevelopmentCodesigningRequestIfNecessary:(void (^)(NSError *, NSString *, NSDictionary *))completionHandler systemType:(EESystemType)systemType {
     [[EEAppleServices sharedInstance] listAllDevelopmentCertificatesForTeamID:[[EEAppleServices sharedInstance] currentTeamID] systemType:systemType withCompletionHandler:^(NSError *error, NSDictionary *plist) {
         if (error) {
-            NSError *error2 = [EEProvisioning _errorFromString:[@"listAllDevelopmentCertificatesForTeamID: " stringByAppendingString:error.localizedDescription]];
-            completionHandler(error2, nil, nil);
+            completionHandler(error, nil, nil);
             return;
         }
 
@@ -512,20 +498,7 @@ static BOOL RPVPrivateKeyMatchesCertificate(NSString *privateKey, NSDictionary *
             return;
         }
 
-        // Verify that the certificate request has been approved.
         NSDictionary *data = [plist objectForKey:@"data"];
-        NSArray *errors = [plist objectForKey:@"errors"];
-        if (errors != nil) {
-            // NOT the userString, since that has an incorrect error reason in.
-            NSString *resultString = [errors[0] objectForKey:@"detail"];
-
-            NSString *desc = [NSString stringWithFormat:@"submitDevelopmentCSR: %@", resultString];
-
-            NSError *error = [EEProvisioning _errorFromString:desc];
-
-            completionHandler(error, nil, nil);
-            return;
-        }
 
         // Double check now that we have been approved.
 
@@ -714,15 +687,7 @@ free_all:
 - (void)_addOrUpdateApplicationID:(NSString *)applicationIdentifier applicationName:(NSString *)applicationName binaryLocation:(NSString *)binaryLocation systemType:(EESystemType)systemType withCompletionHandler:(void (^)(NSError *, NSString *, NSDictionary *))completionHandler {
     [[EEAppleServices sharedInstance] listAllApplicationsForTeamID:[[EEAppleServices sharedInstance] currentTeamID] systemType:systemType withCompletionHandler:^(NSError *error, NSDictionary *plist) {
         if (error) {
-            NSError *err = [EEProvisioning _errorFromString:[@"listAllApplicationsForTeamID: " stringByAppendingString:error.localizedDescription]];
-            completionHandler(err, @"", nil);
-            return;
-        }
-
-        int resultCode = [[plist objectForKey:@"resultCode"] intValue];
-        if (resultCode != 0) {
-            NSError *err = [EEProvisioning _errorFromString:[@"listAllApplicationsForTeamID: " stringByAppendingString:[plist objectForKey:@"resultString"]]];
-            completionHandler(err, @"", nil);
+            completionHandler(error, @"", nil);
             return;
         }
 
@@ -761,15 +726,7 @@ free_all:
                                                          systemType:systemType
                                                withCompletionHandler:^(NSError *error, NSDictionary *deleteResult) {
                 if (error) {
-                    NSError *cleanupError = [EEProvisioning _errorFromString:[@"delete malformed App ID: " stringByAppendingString:error.localizedDescription]];
-                    completionHandler(cleanupError, @"", nil);
-                    return;
-                }
-
-                if ([[deleteResult objectForKey:@"resultCode"] intValue] != 0) {
-                    id serverMessage = [deleteResult objectForKey:@"userString"] ?: [deleteResult objectForKey:@"resultString"];
-                    NSError *cleanupError = [EEProvisioning _errorFromString:[NSString stringWithFormat:@"delete malformed App ID: %@", serverMessage ?: @"Unknown server response"]];
-                    completionHandler(cleanupError, @"", nil);
+                    completionHandler(error, @"", nil);
                     return;
                 }
 
@@ -802,7 +759,7 @@ free_all:
         // We need to check if the user has a paid account or not.
         [[EEAppleServices sharedInstance] listTeamsWithCompletionHandler:^(NSError *error, NSDictionary *dictionary) {
             if (error) {
-                // TODO: handle!
+                completionHandler(error, @"", nil);
                 return;
             }
 
@@ -948,15 +905,7 @@ free_all:
 
                 [[EEAppleServices sharedInstance] addApplicationId:identifier name:name enabledFeatures:enabledFeatures teamID:[[EEAppleServices sharedInstance] currentTeamID] entitlements:entitlements systemType:systemType withCompletionHandler:^(NSError *error, NSDictionary *plist) {
                     if (error) {
-                        NSError *err = [EEProvisioning _errorFromString:[@"addApplicationId: " stringByAppendingString:error.localizedDescription]];
-                        completionHandler(err, @"", nil);
-                        return;
-                    }
-
-                    int resultCode = [[plist objectForKey:@"resultCode"] intValue];
-                    if (resultCode != 0) {
-                        NSError *err = [EEProvisioning _errorFromString:[@"addApplicationId: " stringByAppendingString:[plist objectForKey:@"userString"]]];
-                        completionHandler(err, @"", nil);
+                        completionHandler(error, @"", nil);
                         return;
                     }
 
@@ -991,15 +940,7 @@ free_all:
 
                 [[EEAppleServices sharedInstance] updateApplicationIdId:appIdIdIfExists enabledFeatures:enabledFeatures teamID:[[EEAppleServices sharedInstance] currentTeamID] entitlements:entitlements systemType:systemType withCompletionHandler:^(NSError *error, NSDictionary *plist) {
                     if (error) {
-                        NSError *err = [EEProvisioning _errorFromString:[@"updateApplicationIdId: " stringByAppendingString:error.localizedDescription]];
-                        completionHandler(err, @"", nil);
-                        return;
-                    }
-
-                    int resultCode = [[plist objectForKey:@"resultCode"] intValue];
-                    if (resultCode != 0) {
-                        NSError *err = [EEProvisioning _errorFromString:[@"updateApplicationIdId: " stringByAppendingString:[plist objectForKey:@"userString"]]];
-                        completionHandler(err, @"", nil);
+                        completionHandler(error, @"", nil);
                         return;
                     }
 
@@ -1068,12 +1009,6 @@ free_all:
             return;
         }
 
-        if ([[plist objectForKey:@"resultCode"] intValue] != 0) {
-            NSError *error = [EEProvisioning _errorFromString:[plist objectForKey:@"resultString"]];
-            completionHandler(error, nil);
-            return;
-        }
-
         // We should return the application group ID to the caller's completion block, so we can update the
         // entitlements dictionary.
 
@@ -1136,12 +1071,6 @@ free_all:
                     return;
                 }
 
-                if ([[plist objectForKey:@"resultCode"] intValue] != 0) {
-                    NSError *error = [EEProvisioning _errorFromString:[plist objectForKey:@"resultString"]];
-                    completionHandler(error, nil);
-                    return;
-                }
-
                 // Obtain new "applicationGroup" value for this newly added group.
                 NSString *newGroupName = [[plist objectForKey:@"applicationGroup"] objectForKey:@"applicationGroup"];
 
@@ -1165,12 +1094,6 @@ free_all:
 
     [[EEAppleServices sharedInstance] assignApplicationGroup:groupIdentifier toApplicationIdId:appIdId teamID:[[EEAppleServices sharedInstance] currentTeamID] systemType:systemType withCompletionHandler:^(NSError *error, NSDictionary *plist) {
         if (error) {
-            completionHandler(error);
-            return;
-        }
-
-        if ([[plist objectForKey:@"resultCode"] intValue] != 0) {
-            NSError *error = [EEProvisioning _errorFromString:[plist objectForKey:@"resultString"]];
             completionHandler(error);
             return;
         }
@@ -1208,14 +1131,7 @@ free_all:
 - (void)_downloadTeamProvisioningProfileForAppIdId:(NSString *)appIdId systemType:(EESystemType)systemType withCallback:(void (^)(NSError *, NSData *))completionHandler {
     [[EEAppleServices sharedInstance] getProvisioningProfileForAppIdId:appIdId withTeamID:[[EEAppleServices sharedInstance] currentTeamID] systemType:systemType andCompletionHandler:^(NSError *error, NSDictionary *plist) {
         if (error) {
-            NSError *err = [EEProvisioning _errorFromString:[@"getProvisioningProfileForAppIdId: " stringByAppendingString:error.localizedDescription]];
-            completionHandler(err, nil);
-            return;
-        }
-
-        if ([[plist objectForKey:@"resultCode"] intValue] != 0) {
-            NSError *err = [EEProvisioning _errorFromString:[@"getProvisioningProfileForAppIdId: " stringByAppendingString:[plist objectForKey:@"resultString"]]];
-            completionHandler(err, nil);
+            completionHandler(error, nil);
             return;
         }
 

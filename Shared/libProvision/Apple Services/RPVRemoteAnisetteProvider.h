@@ -39,6 +39,14 @@ extern NSString *const RPVAnisetteDefaultServer;
  */
 + (NSArray<NSDictionary<NSString *, NSString *> *> *)serverOptions;
 
+// Checks that the v3 endpoint answers and that Apple does not block the identity
+// it serves, without loading or modifying the saved identity. Calls sharing one
+// probeCache ask Apple only once per identity.
++ (void)checkServer:(NSString *)server
+       usingSession:(NSURLSession *)session
+         probeCache:(NSMutableDictionary *)probeCache
+         completion:(void (^)(BOOL available))completion;
+
 /**
  Name of the selected server for display, e.g. "Jkcoxson (Mac)" or the custom host.
  */
