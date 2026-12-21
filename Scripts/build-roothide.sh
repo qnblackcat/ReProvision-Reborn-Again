@@ -1,4 +1,5 @@
 #!/bin/sh
+# build-roothide.sh [clean]   the argument is passed on to build-rootless.sh
 
 set -eu
 
@@ -19,7 +20,7 @@ if [ -z "$THEOS_ROOT" ]; then
 fi
 
 if [ "${ROOTHIDE_SKIP_BUILD:-0}" != "1" ]; then
-	"$PROJECT_DIR/Scripts/build-rootless.sh"
+	"$PROJECT_DIR/Scripts/build-rootless.sh" "$@"
 fi
 
 for required in "$ROOTLESS_TREE/Applications/ReProvision.app/ReProvision" "$ROOTLESS_TREE/usr/libexec/reprovisiond"; do

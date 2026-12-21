@@ -1,6 +1,15 @@
 #!/bin/sh
+# build-rootless.sh          incremental build: only changed files are compiled again
+# build-rootless.sh clean    build everything from scratch (after switching branch, changing
+#                            the Podfile or Xcode, and for releases)
 
 set -eu
+
+case "$#:${1:-}" in
+	0:) CLEAN="" ;;
+	1:clean) CLEAN=clean ;;
+	*) echo "Usage: $0 [clean]" >&2; exit 1 ;;
+esac
 
 PROJECT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 THEOS_ROOT=${THEOS:-}
@@ -80,11 +89,13 @@ EXCLUDED_RESOURCES="FIRInAppMessageDisplayStoryboard.storyboard Main.storyboard 
 
 # Clean the app products first so the subsequent Pods build remains available
 # to the final application link step.
-xcodebuild -quiet -project ReProvision.xcodeproj -target iOS -configuration Release \
-	-sdk iphoneos $COMMON_SETTINGS ROOTLESS_PACKAGE=1 clean
+if [ -n "$CLEAN" ]; then
+	xcodebuild -quiet -project ReProvision.xcodeproj -target iOS -configuration Release \
+		-sdk iphoneos $COMMON_SETTINGS ROOTLESS_PACKAGE=1 clean
+fi
 
 xcodebuild -quiet -project Pods/Pods.xcodeproj -target Pods-iOS -configuration Release \
-	-sdk iphoneos $COMMON_SETTINGS EXCLUDED_SOURCE_FILE_NAMES="$EXCLUDED_RESOURCES" clean build
+	-sdk iphoneos $COMMON_SETTINGS EXCLUDED_SOURCE_FILE_NAMES="$EXCLUDED_RESOURCES" $CLEAN build
 
 CLANG_MODULE_CACHE_PATH="$BUILD_ROOT/module-cache" \
 THEOS="$THEOS_ROOT" \
