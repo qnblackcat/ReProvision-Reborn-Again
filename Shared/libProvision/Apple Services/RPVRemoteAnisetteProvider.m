@@ -825,8 +825,7 @@ didCompleteWithError:(NSError *)error {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     NSString *selection = [defaults stringForKey:RPVAnisetteServerPreferenceKey] ?: [self defaultServerValue];
     if ([selection isEqualToString:RPVAnisetteCustomServerValue]) {
-        NSURL *URL = [NSURL URLWithString:[self currentServerURL]];
-        return URL.host ?: @"Custom";
+        return @"Custom";
     }
     for (NSDictionary *option in [self serverOptions]) {
         if ([option[@"value"] isEqualToString:selection]) return option[@"name"];

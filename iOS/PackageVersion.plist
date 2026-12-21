@@ -3,7 +3,7 @@
 <plist version="1.0">
   <dict>
     <key>BugFix</key>
-    <string>3</string>
+    <string>6</string>
     <key>Major</key>
     <string>0</string>
     <key>Minor</key>
@@ -11,6 +11,6 @@
     <key>PackageRevision</key>
     <string></string>
     <key>Stage</key>
-    <string>~release</string>
+    <string></string>
   </dict>
 </plist>

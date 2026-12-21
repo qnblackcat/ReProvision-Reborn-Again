@@ -1,4 +1,5 @@
 #!/bin/sh
+# build-rootful.sh [clean]   the argument is passed on to build-rootless.sh
 
 set -eu
 
@@ -19,7 +20,7 @@ if [ -z "$THEOS_ROOT" ]; then
 fi
 
 if [ "${ROOTFUL_SKIP_BUILD:-0}" != "1" ]; then
-	ROOTLESS_DEPLOYMENT_TARGET=11.0 ROOTLESS_SKIP_PACKAGE=1 "$PROJECT_DIR/Scripts/build-rootless.sh"
+	ROOTLESS_DEPLOYMENT_TARGET=11.0 ROOTLESS_SKIP_PACKAGE=1 "$PROJECT_DIR/Scripts/build-rootless.sh" "$@"
 fi
 
 for required in "$ROOTLESS_TREE/Applications/ReProvision.app/ReProvision" "$ROOTLESS_TREE/usr/libexec/reprovisiond"; do

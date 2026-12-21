@@ -1,5 +1,50 @@
 # Changelog
 
+## v0.8.6-rootful (branch `ios10-13`, iOS 11 to 13)
+
+Includes everything in **v0.8.6** below. The default anisette server is now
+StikStore (`ani3.stikstore.app`) instead of Jkcoxson. Build the package with
+`Scripts/build-rootful.sh`.
+
+**Not tested on an iOS 11 to 13 device yet.**
+
+## v0.8.6
+
+### Anisette servers
+
+- **The status dots now mean the server can sign you in.** Before, a server was
+  green as long as it answered, even when Apple rejected the identity it serves,
+  so sign-in failed on a "working" server. ReProvision now asks Apple about each
+  server's identity and shows blocked ones in red. The check sends a made-up
+  account, never your Apple ID.
+- **The first working server is picked for you.** On the sign-in screen, while no
+  server has been chosen yet, ReProvision takes the first one in the list that
+  passes and warns you if none does. Signing out clears the choice, so the next
+  sign-in checks again.
+- **New default.** `ani3.stikstore.app` replaces `mac-ani.jkcoxson.com`, which
+  Apple currently rejects. If you already picked a server, it is kept.
+- Added four SideStore servers (`.io`, `.app`, `.zip`, `.xyz`).
+- The server list has a short note on what the colours mean. The check can be
+  wrong, so you can still pick a red server.
+- **Custom** is now an entry in the server list, instead of a separate field in
+  **Settings → Advanced**.
+
+### Fixes
+
+- Errors from Apple's developer services now show the failed request, Apple's
+  code and Apple's message, instead of being swallowed or reworded. An account
+  with no developer team now says so.
+- An error from Apple whose number matched one of ReProvision's own codes is no
+  longer mistaken for "already signing" or "no signing required".
+
+### Other changes
+
+- On the sign-in screen, **Clear log** sits under **Share log**. In
+  **Settings → Advanced**, both only show while **Debug Log** is on.
+- The server list can be pulled down to check the servers again.
+- **Sign Out** asks for confirmation.
+- The debug log records which anisette server was used.
+
 ## v0.8.5-rootful (branch `ios10-13`, iOS 11 to 13)
 
 Rootful package for **iOS 11 to 13**. Build it with `Scripts/build-rootful.sh`.

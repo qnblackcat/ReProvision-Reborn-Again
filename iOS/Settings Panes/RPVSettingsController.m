@@ -304,9 +304,17 @@
 }
 
 - (void)didClickSignOut:(id)sender {
-    [RPVResources userDidRequestAccountSignOut];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Sign Out?"
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Sign Out" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        [RPVResources userDidRequestAccountSignOut];
 
-    [self updateSpecifiersForAppleID:@""];
+        [weakSelf updateSpecifiersForAppleID:@""];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)didClickSignIn:(id)sender {

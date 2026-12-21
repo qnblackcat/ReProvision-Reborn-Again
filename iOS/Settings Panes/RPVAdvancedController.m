@@ -16,10 +16,12 @@
 
 #include <notify.h>
 
-@interface RPVAdvancedController () <UIGestureRecognizerDelegate>
+@interface RPVAdvancedController ()
 @property (nonatomic, readwrite) int daemonNotificationToken;
 @property (nonatomic, strong) PSSpecifier *backgroundSigningTestSpecifier;
 @property (nonatomic, strong) PSSpecifier *anisetteServerSpecifier;
+// Share Log and Clear Log, listed only while Debug Log is on.
+@property (nonatomic, strong) NSArray *logActionSpecifiers;
 @property (nonatomic, readwrite) BOOL backgroundSigningTestInProgress;
 @end
 
@@ -34,28 +36,12 @@
 
     [[self navigationItem] setTitle:@"Advanced"];
 
-    // Dismiss the keyboard (Custom anisette server) when tapping outside the field or dragging the list.
-    self.table.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
-    UITapGestureRecognizer *dismissTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(_dismissKeyboard)];
-    dismissTap.cancelsTouchesInView = NO;
-    dismissTap.delegate = self;
-    [self.table addGestureRecognizer:dismissTap];
-
     // Register token for daemon notifications.
     int status = notify_register_check("jp.soh.reprovision.ios/debugStartBackgroundSign", &_daemonNotificationToken);
     if (status != NOTIFY_STATUS_OK) {
         fprintf(stderr, "registration failed (%u)\n", status);
         return;
     }
-}
-
-- (void)_dismissKeyboard {
-    [self.view endEditing:YES];
-}
-
-// Leave taps on the text field itself alone, so it can still gain focus.
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
-    return ![touch.view isKindOfClass:[UITextField class]];
 }
 
 - (id)specifiers {
@@ -138,11 +124,13 @@
 
     PSSpecifier *share = [PSSpecifier preferenceSpecifierNamed:@"Share Log" target:self set:nil get:nil detail:nil cell:PSButtonCell edit:nil];
     share->action = @selector(shareSignInLog:);
-    [array addObject:share];
 
     PSSpecifier *clear = [PSSpecifier preferenceSpecifierNamed:@"Clear Log" target:self set:nil get:nil detail:nil cell:PSButtonCell edit:nil];
     clear->action = @selector(clearSignInLog:);
-    [array addObject:clear];
+
+    self.logActionSpecifiers = @[share, clear];
+    if ([RPVLoginImpl diagnosticsEnabled])
+        [array addObjectsFromArray:self.logActionSpecifiers];
 
     return array;
 }
@@ -152,7 +140,15 @@
 }
 
 - (void)setDebugLog:(id)value specifier:(PSSpecifier *)specifier {
+    BOOL wasEnabled = [RPVLoginImpl diagnosticsEnabled];
     [RPVLoginImpl setDiagnosticsEnabled:[value boolValue]];
+    if (wasEnabled == [value boolValue]) return;
+
+    if ([value boolValue]) {
+        [self insertContiguousSpecifiers:self.logActionSpecifiers afterSpecifier:specifier animated:YES];
+    } else {
+        [self removeContiguousSpecifiers:self.logActionSpecifiers animated:YES];
+    }
 }
 
 - (void)clearSignInLog:(id)sender {
@@ -190,7 +186,7 @@
     NSMutableArray *array = [NSMutableArray array];
 
     PSSpecifier *group = [PSSpecifier groupSpecifierWithName:@"Anisette Server"];
-    [group setProperty:@"Changing the server or resetting anisette discards the current device identity. Sign out and sign in again afterwards.\n\nThe custom server is used only when Custom is selected." forKey:@"footerText"];
+    [group setProperty:@"Changing the server or resetting anisette discards the current device identity. Sign out and sign in again afterwards." forKey:@"footerText"];
     [array addObject:group];
 
     PSSpecifier *server = [PSSpecifier preferenceSpecifierNamed:@"Server" target:self set:@selector(setPreferenceValue:specifier:) get:@selector(readPreferenceValue:) detail:NSClassFromString(@"PSListItemsController") cell:PSLinkListCell edit:nil];
@@ -208,13 +204,6 @@
     server.shortTitleDictionary = server.titleDictionary;
     [server setProperty:RPVAnisetteServerPreferenceKey forKey:@"key"];
     [array addObject:server];
-
-    PSSpecifier *custom = [PSSpecifier preferenceSpecifierNamed:@"Custom" target:self set:@selector(setPreferenceValue:specifier:) get:@selector(readPreferenceValue:) detail:nil cell:PSEditTextCell edit:nil];
-    [custom setProperty:RPVAnisetteCustomServerPreferenceKey forKey:@"key"];
-    [custom setProperty:@"ani.yourserver.com" forKey:@"placeholder"];
-    [custom setProperty:@YES forKey:@"isURL"];
-    [custom setProperty:@YES forKey:@"noAutoCorrect"];
-    [array addObject:custom];
 
     PSSpecifier *reset = [PSSpecifier preferenceSpecifierNamed:@"Reset Anisette" target:self set:nil get:nil detail:nil cell:PSButtonCell edit:nil];
     reset->action = @selector(resetAnisette:);
