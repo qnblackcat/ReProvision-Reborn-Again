@@ -17,6 +17,10 @@
     self.navigationItem.title = @"Anisette Server";
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.options = [RPVRemoteAnisetteProvider serverOptions];
+
+    UIRefreshControl *refresh = [[UIRefreshControl alloc] init];
+    [refresh addTarget:self action:@selector(_checkServers) forControlEvents:UIControlEventValueChanged];
+    self.tableView.refreshControl = refresh;
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -30,6 +34,7 @@
     [self.checkSession invalidateAndCancel];
     self.checkSession = nil;
     self.navigationItem.rightBarButtonItem = nil;
+    [self.tableView.refreshControl endRefreshing];
 }
 
 - (void)_checkServers {
@@ -59,7 +64,9 @@
     spinner.isAccessibilityElement = YES;
     spinner.accessibilityLabel = @"Checking server availability";
     [spinner startAnimating];
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithCustomView:spinner];
+    // A pull to refresh already shows its own spinner.
+    self.navigationItem.rightBarButtonItem = self.tableView.refreshControl.isRefreshing
+        ? nil : [[UIBarButtonItem alloc] initWithCustomView:spinner];
 
     id storedHost = [RPVResources preferenceValueForKey:RPVAnisetteCustomServerPreferenceKey];
     NSString *customHost = [storedHost isKindOfClass:NSString.class] ? storedHost : nil;
@@ -83,6 +90,7 @@
 
                 if (--controller.pendingChecks == 0) {
                     controller.navigationItem.rightBarButtonItem = nil;
+                    [controller.tableView.refreshControl endRefreshing];
                     [controller.checkSession finishTasksAndInvalidate];
                     controller.checkSession = nil;
                 }
@@ -97,6 +105,36 @@
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     return section == 0 ? self.options.count : 1;
+}
+
+// A custom header, since the grouped style's own one is tall and puts its text
+// at the bottom.
+- (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
+    if (section != 0) return nil;
+
+    UILabel *label = [[UILabel alloc] init];
+    label.text = @"PULL DOWN TO REFRESH";
+    label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    label.adjustsFontForContentSizeCategory = YES;
+    if (@available(iOS 13.0, *)) {
+        label.textColor = UIColor.secondaryLabelColor;
+    } else {
+        label.textColor = UIColor.grayColor;
+    }
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+
+    // A header view's content view takes the same side margins as the rows, on
+    // every iOS version. A plain UIView did not on iOS 16.
+    UITableViewHeaderFooterView *header = [[UITableViewHeaderFooterView alloc] initWithReuseIdentifier:nil];
+    UIView *content = header.contentView;
+    [content addSubview:label];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.topAnchor constraintEqualToAnchor:content.topAnchor constant:10],
+        [label.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-10],
+        [label.leadingAnchor constraintEqualToAnchor:content.layoutMarginsGuide.leadingAnchor],
+        [label.trailingAnchor constraintLessThanOrEqualToAnchor:content.layoutMarginsGuide.trailingAnchor],
+    ]];
+    return header;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
